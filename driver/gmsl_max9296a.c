@@ -5,9 +5,12 @@
  * This driver owns the deserializer: reset, power over coax, the mode of each
  * link (GMSL1 or GMSL2), link enables, video pipes and their DT/VC maps, the
  * two MIPI CSI-2 ports, CSI_OUT_EN (left on) and the per-port PHY standby
- * that starts a port's output. It registers no V4L2 subdev: each camera stays
- * the CSI-2 source towards its receiver and calls in through the ops table in
- * gmsl_max9296a.h.
+ * that starts a port's output. Cameras call in through the ops table in
+ * gmsl_max9296a.h. Normally it registers no V4L2 subdev: each camera stays the
+ * CSI-2 source towards its own receiver. With a "ports" graph in DT (both
+ * links on one MIPI port, one CSI-2 receiver for two cameras) it registers a
+ * subdev between the cameras and the receiver; see "One MIPI port for both
+ * cameras" below.
  *
  * Port start: the MAX9296A starts both MIPI ports as soon as CSI_OUT_EN is set
  * and any pipe has video, and a CSI-2 receiver that is enabled after its port
@@ -41,10 +44,15 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/of_graph.h>
 #include <linux/property.h>
 #include <linux/slab.h>
 #include <linux/sysfs.h>
 #include <linux/workqueue.h>
+#include <media/v4l2-async.h>
+#include <media/v4l2-ctrls.h>
+#include <media/v4l2-mediabus.h>
+#include <media/v4l2-subdev.h>
 
 #include "gmsl_max9296a.h"
 
@@ -112,6 +120,11 @@
 /* TX source ID registers, set to the new address (upstream max_ser_fix_tx_ids) */
 static const u16 ser_tr3_regs[] = { 0x007b, 0x0083, 0x008b, 0x0093, 0x00a3, 0x00ab };
 
+/* subdev pads (shared-port mode): sinks = links, then one source per receiver channel */
+#define DES_MAX_CHANNELS	4
+#define DES_PAD_SINK(l)		(l)
+#define DES_PAD_SOURCE(c)	(GMSL_DES_NUM_LINKS + (c))
+
 #define DELAY_MS		200	/* settle time used by the vendor sequence */
 #define MAX_DEFERRED		4
 
@@ -164,6 +177,21 @@ struct gmsl_des {
 	unsigned long probe_jiffies;
 	struct delayed_work retry_work;	/* re-attach deferred GMSL2 clients */
 	struct device *deferred[MAX_DEFERRED];
+
+	/* one MIPI port for both cameras: subdev between them and the receiver */
+	bool has_sd;
+	u32 sd_port;			/* the shared MIPI port */
+	unsigned int n_channels;	/* receiver channels = source pads */
+	int chan_link[DES_MAX_CHANNELS];	/* link of each source pad, -1: none */
+	struct v4l2_subdev sd;
+	struct media_pad pads[GMSL_DES_NUM_LINKS + DES_MAX_CHANNELS];
+	struct v4l2_ctrl_handler ctrls;
+	s64 sd_link_freq;
+	struct v4l2_async_notifier nf;
+	struct mutex sd_lock;		/* cam[], cam_pad[], cam_streaming */
+	struct v4l2_subdev *cam[GMSL_DES_NUM_LINKS];
+	unsigned int cam_pad[GMSL_DES_NUM_LINKS];
+	u8 cam_streaming;		/* links whose camera this subdev started */
 };
 
 /* ------------------------------------------------------------------ */
@@ -347,6 +375,61 @@ clash:
 	return dev_err_probe(des->dev, -EINVAL, "two GMSL2 links: I2C alias clash\n");
 }
 
+/*
+ * Optional "ports" graph: port@0 / port@1 are the link A / link B cameras,
+ * port@2 the CSI-2 receiver both links share. Without it each camera
+ * connects to its receiver itself and no subdev is registered.
+ *
+ * The output endpoint may carry gmsl,channels = <cA cB>: the receiver
+ * channel (= source pad order) of each link, for receivers whose channels
+ * are not all alike (rp1-cfe: channel 1 is metadata only, so <0 2>).
+ */
+static int des_parse_graph(struct gmsl_des *des)
+{
+	struct device *dev = des->dev;
+	struct device_node *ep;
+	u32 ch[GMSL_DES_NUM_LINKS] = { 0, 1 };
+	int port = -1, l, n;
+
+	ep = of_graph_get_endpoint_by_regs(dev->of_node, 2, -1);
+	if (!ep)
+		return 0;
+	n = of_property_count_u32_elems(ep, "gmsl,channels");
+	if (n > 0 && (n != GMSL_DES_NUM_LINKS ||
+		      of_property_read_u32_array(ep, "gmsl,channels", ch, n))) {
+		of_node_put(ep);
+		return dev_err_probe(dev, -EINVAL, "%pOF: gmsl,channels needs one entry per link\n", ep);
+	}
+	of_node_put(ep);
+	if (ch[0] >= DES_MAX_CHANNELS || ch[1] >= DES_MAX_CHANNELS || ch[0] == ch[1])
+		return dev_err_probe(dev, -EINVAL, "gmsl,channels: two distinct channels below %d\n",
+				     DES_MAX_CHANNELS);
+
+	for (n = 0; n < DES_MAX_CHANNELS; n++)
+		des->chan_link[n] = -1;
+	des->n_channels = 0;
+	for (l = 0; l < GMSL_DES_NUM_LINKS; l++) {
+		if (!des->links[l].present)
+			continue;
+		if (port >= 0 && des->links[l].info.mipi_port != port)
+			return dev_err_probe(dev, -EINVAL,
+					     "a ports graph needs both links on one MIPI port\n");
+		port = des->links[l].info.mipi_port;
+		ep = of_graph_get_endpoint_by_regs(dev->of_node, l, -1);
+		if (!ep)
+			return dev_err_probe(dev, -EINVAL, "link %c has no camera in the ports graph (port@%d)\n",
+					     'A' + l, l);
+		of_node_put(ep);
+		des->chan_link[ch[l]] = l;
+		des->n_channels = max(des->n_channels, ch[l] + 1);
+	}
+	if (port < 0)
+		return dev_err_probe(dev, -EINVAL, "ports graph without links\n");
+	des->sd_port = port;
+	des->has_sd = true;
+	return 0;
+}
+
 static int des_parse_dt(struct gmsl_des *des)
 {
 	struct device *dev = des->dev;
@@ -466,12 +549,21 @@ static int des_parse_dt(struct gmsl_des *des)
 				    'X' + des->links[0].info.pipe);
 		goto put_links;
 	}
+	/* Two links on one MIPI port are told apart by their virtual channel. */
+	if (des->links[0].present && des->links[1].present &&
+	    des->links[0].info.mipi_port == des->links[1].info.mipi_port &&
+	    des->links[0].info.vc == des->links[1].info.vc) {
+		ret = dev_err_probe(dev, -EINVAL, "both links on MIPI port %c need distinct gmsl,vc\n",
+				    'A' + des->links[0].info.mipi_port);
+		goto put_links;
+	}
 	if (n_gmsl2 == 2) {
 		ret = des_check_dual(des);
 		if (ret)
 			goto put_links;
 		des->split = true;
 	}
+	ret = des_parse_graph(des);
 
 put_links:
 	of_node_put(links);
@@ -1280,6 +1372,352 @@ const struct gmsl_des_ops gmsl_max9296a_ops = {
 EXPORT_SYMBOL_GPL(gmsl_max9296a_ops);
 
 /* ------------------------------------------------------------------ */
+/* One MIPI port for both cameras (V4L2 subdev)                        */
+
+/*
+ * With both links on one MIPI port, the two cameras reach one CSI-2 receiver
+ * and are told apart by virtual channel. A receiver takes one source subdev,
+ * so this subdev stands between them:
+ *
+ *   camera A -> pad 0 (sink)            pad 2 + cA (source) -> receiver
+ *   camera B -> pad 1 (sink)            pad 2 + cB (source) -> receiver
+ *
+ * Source pads are in receiver channel order (gmsl,channels; unassigned ones
+ * are placeholders). Each source pad reports its link's VC and data type in
+ * get_frame_desc and the camera's format; LINK_FREQ is the shared port's.
+ * s_stream() starts or stops every camera behind it: the receiver starts
+ * its source once, when all of its linked channels stream, so the cameras
+ * on a shared port start and stop together.
+ */
+struct des_asc {
+	struct v4l2_async_connection base;
+	u32 link;
+};
+
+static struct gmsl_des *sd_to_des(struct v4l2_subdev *sd)
+{
+	return container_of(sd, struct gmsl_des, sd);
+}
+
+/* Link behind @pad, or -EINVAL for a placeholder pad. */
+static int des_pad_link(struct gmsl_des *des, unsigned int pad)
+{
+	if (pad < GMSL_DES_NUM_LINKS)
+		return des->links[pad].present ? pad : -EINVAL;
+	pad -= GMSL_DES_NUM_LINKS;
+	if (pad >= des->n_channels || des->chan_link[pad] < 0)
+		return -EINVAL;
+	return des->chan_link[pad];
+}
+
+/* The camera of @pad's link and its source pad; -EPIPE if not bound yet. */
+static int des_pad_cam(struct gmsl_des *des, unsigned int pad,
+		       struct v4l2_subdev **cam, unsigned int *cam_pad)
+{
+	int l = des_pad_link(des, pad);
+
+	if (l < 0)
+		return l;
+	mutex_lock(&des->sd_lock);
+	*cam = des->cam[l];
+	*cam_pad = des->cam_pad[l];
+	mutex_unlock(&des->sd_lock);
+	return *cam ? 0 : -EPIPE;
+}
+
+static int des_sd_get_fmt(struct v4l2_subdev *sd, struct v4l2_subdev_state *state,
+			  struct v4l2_subdev_format *fmt)
+{
+	struct gmsl_des *des = sd_to_des(sd);
+	struct v4l2_subdev_format f = { .which = V4L2_SUBDEV_FORMAT_ACTIVE };
+	struct v4l2_subdev *cam;
+	int ret;
+
+	ret = des_pad_cam(des, fmt->pad, &cam, &f.pad);
+	if (ret)
+		return ret;
+	ret = v4l2_subdev_call_state_active(cam, pad, get_fmt, &f);
+	if (ret)
+		return ret;
+	fmt->format = f.format;
+	return 0;
+}
+
+/* Formats are the camera's: an active set goes to it, a try set is answered with it. */
+static int des_sd_set_fmt(struct v4l2_subdev *sd, struct v4l2_subdev_state *state,
+			  struct v4l2_subdev_format *fmt)
+{
+	struct gmsl_des *des = sd_to_des(sd);
+	struct v4l2_subdev_format f = { .which = V4L2_SUBDEV_FORMAT_ACTIVE };
+	struct v4l2_subdev *cam;
+	int ret;
+
+	if (fmt->which == V4L2_SUBDEV_FORMAT_TRY)
+		return des_sd_get_fmt(sd, state, fmt);
+	ret = des_pad_cam(des, fmt->pad, &cam, &f.pad);
+	if (ret)
+		return ret;
+	f.format = fmt->format;
+	ret = v4l2_subdev_call_state_active(cam, pad, set_fmt, &f);
+	if (ret)
+		return ret;
+	fmt->format = f.format;
+	return 0;
+}
+
+static int des_sd_enum_mbus_code(struct v4l2_subdev *sd, struct v4l2_subdev_state *state,
+				 struct v4l2_subdev_mbus_code_enum *code)
+{
+	struct gmsl_des *des = sd_to_des(sd);
+	struct v4l2_subdev_mbus_code_enum c = {
+		.which = V4L2_SUBDEV_FORMAT_ACTIVE, .index = code->index,
+	};
+	struct v4l2_subdev *cam;
+	int ret;
+
+	ret = des_pad_cam(des, code->pad, &cam, &c.pad);
+	if (ret)
+		return ret;
+	ret = v4l2_subdev_call_state_active(cam, pad, enum_mbus_code, &c);
+	if (ret)
+		return ret;
+	code->code = c.code;
+	return 0;
+}
+
+static int des_sd_get_frame_desc(struct v4l2_subdev *sd, unsigned int pad,
+				 struct v4l2_mbus_frame_desc *fd)
+{
+	struct gmsl_des *des = sd_to_des(sd);
+	const struct gmsl_des_link_info *li;
+	int l;
+
+	if (pad < GMSL_DES_NUM_LINKS)
+		return -EINVAL;
+	l = des_pad_link(des, pad);
+	if (l < 0)
+		return l;
+	li = &des->links[l].info;
+	memset(fd, 0, sizeof(*fd));
+	fd->type = V4L2_MBUS_FRAME_DESC_TYPE_CSI2;
+	fd->num_entries = 1;
+	fd->entry[0].bus.csi2.vc = li->vc;
+	fd->entry[0].bus.csi2.dt = li->data_type;
+	return 0;
+}
+
+static int des_sd_get_mbus_config(struct v4l2_subdev *sd, unsigned int pad,
+				  struct v4l2_mbus_config *cfg)
+{
+	struct gmsl_des *des = sd_to_des(sd);
+
+	memset(cfg, 0, sizeof(*cfg));
+	cfg->type = V4L2_MBUS_CSI2_DPHY;
+	cfg->bus.mipi_csi2.num_data_lanes = des->port_lanes[des->sd_port];
+	cfg->link_freq = des->port_freq[des->sd_port];
+	return 0;
+}
+
+static void des_sd_stop(struct gmsl_des *des)
+{
+	u32 l;
+
+	for (l = 0; l < GMSL_DES_NUM_LINKS; l++) {
+		if (!(des->cam_streaming & BIT(l)))
+			continue;
+		if (des->cam[l])
+			v4l2_subdev_call(des->cam[l], video, s_stream, 0);
+		des->cam_streaming &= ~BIT(l);
+	}
+}
+
+/*
+ * Start every bound camera. A camera that fails to start is logged and left
+ * out (the other one may be all the receiver streams); fail if none starts.
+ */
+static int des_sd_s_stream(struct v4l2_subdev *sd, int enable)
+{
+	struct gmsl_des *des = sd_to_des(sd);
+	int ret = 0, err = -ENOLINK;
+	u32 l;
+
+	mutex_lock(&des->sd_lock);
+	if (!enable) {
+		des_sd_stop(des);
+		goto out;
+	}
+	if (des->cam_streaming)		/* the receiver restarts its source per node */
+		goto out;
+	for (l = 0; l < GMSL_DES_NUM_LINKS; l++) {
+		if (!des->cam[l])
+			continue;
+		ret = v4l2_subdev_call(des->cam[l], video, s_stream, 1);
+		if (ret) {
+			dev_err(des->dev, "link %c: camera %s did not start (%d)\n",
+				'A' + l, des->cam[l]->name, ret);
+			err = ret;
+			continue;
+		}
+		des->cam_streaming |= BIT(l);
+	}
+	ret = des->cam_streaming ? 0 : err;
+out:
+	mutex_unlock(&des->sd_lock);
+	return ret;
+}
+
+static const struct v4l2_subdev_video_ops des_sd_video_ops = {
+	.s_stream = des_sd_s_stream,
+};
+
+static const struct v4l2_subdev_pad_ops des_sd_pad_ops = {
+	.enum_mbus_code = des_sd_enum_mbus_code,
+	.get_fmt = des_sd_get_fmt,
+	.set_fmt = des_sd_set_fmt,
+	.get_frame_desc = des_sd_get_frame_desc,
+	.get_mbus_config = des_sd_get_mbus_config,
+	.link_validate = v4l2_subdev_link_validate_default,
+};
+
+static const struct v4l2_subdev_ops des_sd_ops = {
+	.video = &des_sd_video_ops,
+	.pad = &des_sd_pad_ops,
+};
+
+static const struct media_entity_operations des_sd_entity_ops = {
+	.link_validate = v4l2_subdev_link_validate,
+};
+
+static int des_nf_bound(struct v4l2_async_notifier *nf, struct v4l2_subdev *cam,
+			struct v4l2_async_connection *asc)
+{
+	struct gmsl_des *des = container_of(nf, struct gmsl_des, nf);
+	u32 l = container_of(asc, struct des_asc, base)->link;
+	int pad, ret;
+
+	pad = media_entity_get_fwnode_pad(&cam->entity, asc->match.fwnode,
+					  MEDIA_PAD_FL_SOURCE);
+	if (pad < 0)
+		return dev_err_probe(des->dev, pad, "link %c: %s has no source pad\n",
+				     'A' + l, cam->name);
+	ret = media_create_pad_link(&cam->entity, pad, &des->sd.entity,
+				    DES_PAD_SINK(l),
+				    MEDIA_LNK_FL_ENABLED | MEDIA_LNK_FL_IMMUTABLE);
+	if (ret)
+		return ret;
+	mutex_lock(&des->sd_lock);
+	des->cam[l] = cam;
+	des->cam_pad[l] = pad;
+	mutex_unlock(&des->sd_lock);
+	dev_info(des->dev, "link %c: %s -> MIPI port %c VC%u\n", 'A' + l, cam->name,
+		 'A' + des->sd_port, des->links[l].info.vc);
+	return 0;
+}
+
+static void des_nf_unbind(struct v4l2_async_notifier *nf, struct v4l2_subdev *cam,
+			  struct v4l2_async_connection *asc)
+{
+	struct gmsl_des *des = container_of(nf, struct gmsl_des, nf);
+	u32 l = container_of(asc, struct des_asc, base)->link;
+
+	mutex_lock(&des->sd_lock);
+	des->cam_streaming &= ~BIT(l);
+	des->cam[l] = NULL;
+	mutex_unlock(&des->sd_lock);
+}
+
+static const struct v4l2_async_notifier_operations des_nf_ops = {
+	.bound = des_nf_bound,
+	.unbind = des_nf_unbind,
+};
+
+static int des_sd_register(struct gmsl_des *des)
+{
+	struct v4l2_subdev *sd = &des->sd;
+	struct v4l2_ctrl *ctrl;
+	unsigned int i, n_pads = GMSL_DES_NUM_LINKS + des->n_channels;
+	u32 l;
+	int ret;
+
+	/* not v4l2_i2c_subdev_init(): the i2c clientdata stays the gmsl_des */
+	v4l2_subdev_init(sd, &des_sd_ops);
+	sd->owner = THIS_MODULE;
+	sd->dev = des->dev;
+	v4l2_i2c_subdev_set_name(sd, des->i2c, NULL, NULL);
+	sd->flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
+	sd->entity.function = MEDIA_ENT_F_VID_IF_BRIDGE;
+	sd->entity.ops = &des_sd_entity_ops;
+	for (i = 0; i < n_pads; i++)
+		des->pads[i].flags = i < GMSL_DES_NUM_LINKS ? MEDIA_PAD_FL_SINK
+							    : MEDIA_PAD_FL_SOURCE;
+	ret = media_entity_pads_init(&sd->entity, n_pads, des->pads);
+	if (ret)
+		return ret;
+
+	/* the receiver sets its D-PHY rate from LINK_FREQ */
+	des->sd_link_freq = des->port_freq[des->sd_port];
+	v4l2_ctrl_handler_init(&des->ctrls, 1);
+	ctrl = v4l2_ctrl_new_int_menu(&des->ctrls, NULL, V4L2_CID_LINK_FREQ, 0, 0,
+				      &des->sd_link_freq);
+	if (ctrl)
+		ctrl->flags |= V4L2_CTRL_FLAG_READ_ONLY;
+	ret = des->ctrls.error;
+	if (ret)
+		goto err_ctrls;
+	sd->ctrl_handler = &des->ctrls;
+
+	v4l2_async_subdev_nf_init(&des->nf, sd);
+	des->nf.ops = &des_nf_ops;
+	for (l = 0; l < GMSL_DES_NUM_LINKS; l++) {
+		struct fwnode_handle *ep;
+		struct des_asc *asc;
+
+		if (!des->links[l].present)
+			continue;
+		ep = fwnode_graph_get_endpoint_by_id(dev_fwnode(des->dev), l, 0,
+						     FWNODE_GRAPH_ENDPOINT_NEXT);
+		if (!ep) {
+			ret = -EINVAL;
+			goto err_nf;
+		}
+		asc = v4l2_async_nf_add_fwnode_remote(&des->nf, ep, struct des_asc);
+		fwnode_handle_put(ep);
+		if (IS_ERR(asc)) {
+			ret = PTR_ERR(asc);
+			goto err_nf;
+		}
+		asc->link = l;
+	}
+	ret = v4l2_async_nf_register(&des->nf);
+	if (ret)
+		goto err_nf;
+	ret = v4l2_async_register_subdev(sd);
+	if (ret)
+		goto err_nf_unreg;
+	dev_info(des->dev, "one MIPI port (%c) for both links: subdev %s, %u source pads\n",
+		 'A' + des->sd_port, sd->name, des->n_channels);
+	return 0;
+
+err_nf_unreg:
+	v4l2_async_nf_unregister(&des->nf);
+err_nf:
+	v4l2_async_nf_cleanup(&des->nf);
+err_ctrls:
+	v4l2_ctrl_handler_free(&des->ctrls);
+	media_entity_cleanup(&sd->entity);
+	return ret;
+}
+
+static void des_sd_unregister(struct gmsl_des *des)
+{
+	v4l2_async_unregister_subdev(&des->sd);
+	v4l2_async_nf_unregister(&des->nf);
+	v4l2_async_nf_cleanup(&des->nf);
+	v4l2_ctrl_handler_free(&des->ctrls);
+	media_entity_cleanup(&des->sd.entity);
+}
+
+/* ------------------------------------------------------------------ */
 /* Driver                                                              */
 
 static ssize_t status_show(struct device *dev, struct device_attribute *attr, char *buf)
@@ -1309,6 +1747,7 @@ static int des_probe(struct i2c_client *i2c)
 	des->dev = dev;
 	mutex_init(&des->lock);
 	mutex_init(&des->claim_lock);
+	mutex_init(&des->sd_lock);
 	INIT_DELAYED_WORK(&des->retry_work, des_retry_work);
 	i2c_set_clientdata(i2c, des);
 
@@ -1329,6 +1768,13 @@ static int des_probe(struct i2c_client *i2c)
 	ret = device_create_file(dev, &dev_attr_status);
 	if (ret)
 		return ret;
+	if (des->has_sd) {
+		ret = des_sd_register(des);
+		if (ret) {
+			device_remove_file(dev, &dev_attr_status);
+			return dev_err_probe(dev, ret, "subdev registration failed\n");
+		}
+	}
 
 	dev_info(dev, "MAX9296A ready: links %s%s, ports %s%s\n",
 		 des->links[0].present ? (des->links[0].info.mode == GMSL_DES_MODE_GMSL1 ? "A:gmsl1 " : "A:gmsl2 ") : "",
@@ -1346,6 +1792,8 @@ static void des_remove(struct i2c_client *i2c)
 {
 	struct gmsl_des *des = i2c_get_clientdata(i2c);
 
+	if (des->has_sd)
+		des_sd_unregister(des);
 	WRITE_ONCE(des->ready, false);
 	cancel_delayed_work_sync(&des->retry_work);
 	des_retry_work(&des->retry_work.work);	/* drops remaining references */
@@ -1353,6 +1801,7 @@ static void des_remove(struct i2c_client *i2c)
 	/* clients are unbound first (device links); quiesce the outputs */
 	des_update(des, REG_MIPI_PHY2, 0xf0, 0x00);
 	des_update(des, REG_BACKTOP12, BACKTOP12_CSI_OUT_EN, 0);
+	mutex_destroy(&des->sd_lock);
 	mutex_destroy(&des->claim_lock);
 	mutex_destroy(&des->lock);
 }

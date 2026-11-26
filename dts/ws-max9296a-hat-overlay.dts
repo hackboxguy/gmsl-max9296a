@@ -17,6 +17,14 @@
  *                        second GMSL2 camera (serializer 0x41, sensor 0x12)
  *   b-vd56g4-dual        VD56G4 on link B, likewise (serializer 0x42, sensor 0x11)
  *   oms-dms              both: OMS on HAT GMSL0 + VD56G4 on HAT GMSL1
+ *
+ * Both cameras through one FFC (HAT CSI0 -> Pi J4), told apart by virtual
+ * channel: link A -> /dev/video of rp1-cfe csi2_ch0, link B -> csi2_ch2.
+ * The two cameras start and stop together. Pick one per link:
+ *   a-oms-1csi, a-1mp-1csi        link A camera
+ *   b-vd56g4-1csi, b-1mp-1csi     link B camera
+ *   oms-dms-1csi                  = a-oms-1csi + b-vd56g4-1csi
+ * (OMS + 1MP is not possible on one port: 500 vs 300 MHz.)
  * Other pairs of GMSL2 cameras need the same treatment (distinct serializer
  * addresses and sensor aliases, one GMSL2 rate).
  *
@@ -596,6 +604,239 @@
 		};
 	};
 
+	/*
+	 * ---- one MIPI port for both cameras (*-1csi) ----
+	 * Both links on MIPI port A (HAT CSI0 -> Pi J4) told apart by virtual
+	 * channel; the deserializer registers a subdev between the cameras and
+	 * the receiver: link A -> VC0 -> rp1-cfe csi2_ch0, link B -> VC1 ->
+	 * csi2_ch2 (channel 1 is metadata only). Each *-1csi camera adds its
+	 * own port@0/port@1 to the deserializer's graph; the receiver side is
+	 * shared (fragments 25, 26). The receiver starts both cameras together.
+	 */
+	f_1c_out: fragment@25 {
+		target = <&i2c_csi_dsi0>;
+		__dormant__ {
+			max9296a@48 {
+				ports {
+					#address-cells = <1>;
+					#size-cells = <0>;
+					port@2 {
+						reg = <2>;
+						des_1c_out: endpoint {
+							remote-endpoint = <&csi_1c_ep>;
+							data-lanes = <1 2 3 4>;
+							gmsl,channels = <0 2>;
+						};
+					};
+				};
+			};
+		};
+	};
+	f_1c_csi: fragment@26 {
+		target = <&csi1>;
+		__dormant__ {
+			status = "okay";
+			brcm,media-controller;
+			port {
+				csi_1c_ep: endpoint {
+					remote-endpoint = <&des_1c_out>;
+					clock-lanes = <0>;
+					data-lanes = <1 2 3 4>;
+					clock-noncontinuous;
+				};
+			};
+		};
+	};
+	/* OMS on link A (link: fragment 19, VC0) */
+	f_aoms1c_cam: fragment@27 {
+		target = <&i2c_csi_dsi0>;
+		__dormant__ {
+			#address-cells = <1>;
+			#size-cells = <0>;
+			max9296a@48 {
+				ports {
+					#address-cells = <1>;
+					#size-cells = <0>;
+					port@0 {
+						reg = <0>;
+						des_in_aoms: endpoint {
+							remote-endpoint = <&aoms1c_ep>;
+						};
+					};
+				};
+			};
+			vb1940@12 {
+				compatible = "harman,vb1940";
+				reg = <0x12>;
+				status = "okay";
+				port-index = <0>;
+				gmsl,deserializer = <&max9296a>;
+				gmsl,link = <0>;
+				gmsl,ser-addr = <0x41>;
+				gmsl,eeprom-addr = <0x55>;
+				st,mipi-mbps = <500>;
+				port {
+					aoms1c_ep: endpoint {
+						clock-lanes = <0>;
+						data-lanes = <1 2 3 4>;
+						link-frequencies = /bits/ 64 <500000000>;
+						remote-endpoint = <&des_in_aoms>;
+					};
+				};
+			};
+		};
+	};
+	/* VD56G4 on link B, VC1 on port A; 8-bit double pixel like the OMS */
+	f_bvd1c_link: fragment@28 {
+		target = <&i2c_csi_dsi0>;
+		__dormant__ {
+			max9296a@48 {
+				links {
+					#address-cells = <1>;
+					#size-cells = <0>;
+					link_b_vd1c: link@1 {
+						reg = <1>;
+						gmsl,mode = "gmsl2";
+						gmsl,rate-gbps = <3>;
+						gmsl,ser-addr = <0x42>;
+						gmsl,i2c-translate = <0x11 0x10>;
+						gmsl,ser-pipe = <2>;	/* MAX96717 pipe Z */
+						gmsl,stream-id = <1>;
+						gmsl,pipe = <1>;	/* Y */
+						gmsl,bpp8-double;
+						gmsl,data-type = <0x2a>;
+						gmsl,vc = <1>;
+						gmsl,mipi-port = <0>;
+					};
+				};
+			};
+		};
+	};
+	f_bvd1c_cam: fragment@29 {
+		target = <&i2c_csi_dsi0>;
+		__dormant__ {
+			#address-cells = <1>;
+			#size-cells = <0>;
+			max9296a@48 {
+				ports {
+					#address-cells = <1>;
+					#size-cells = <0>;
+					port@1 {
+						reg = <1>;
+						des_in_bvd: endpoint {
+							remote-endpoint = <&bvd1c_ep>;
+						};
+					};
+				};
+			};
+			vd56g4@11 {
+				compatible = "harman,vd56g4";
+				reg = <0x11>;
+				status = "okay";
+				port-index = <0>;
+				gmsl,deserializer = <&max9296a>;
+				gmsl,link = <1>;
+				gmsl,ser-addr = <0x42>;
+				port {
+					bvd1c_ep: endpoint {
+						clock-lanes = <0>;
+						data-lanes = <1 2 3 4>;
+						link-frequencies = /bits/ 64 <500000000>;
+						remote-endpoint = <&des_in_bvd>;
+					};
+				};
+			};
+		};
+	};
+	/* 1MP on link A (link: fragment 1, VC0) */
+	f_a1mp1c_cam: fragment@30 {
+		target = <&i2c_csi_dsi0>;
+		__dormant__ {
+			#address-cells = <1>;
+			#size-cells = <0>;
+			max9296a@48 {
+				ports {
+					#address-cells = <1>;
+					#size-cells = <0>;
+					port@0 {
+						reg = <0>;
+						des_in_a1mp: endpoint {
+							remote-endpoint = <&a1mp1c_ep>;
+						};
+					};
+				};
+			};
+			gmsl1mp@42 {
+				compatible = "waveshare,gmsl-1mp-camera-a";
+				reg = <0x42>;
+				status = "okay";
+				gmsl,deserializer = <&max9296a>;
+				gmsl,link = <0>;
+				port {
+					a1mp1c_ep: endpoint {
+						clock-lanes = <0>;
+						data-lanes = <1 2 3 4>;
+						link-frequencies = /bits/ 64 <300000000>;
+						remote-endpoint = <&des_in_a1mp>;
+					};
+				};
+			};
+		};
+	};
+	/* 1MP on link B, VC1 on port A */
+	f_b1mp1c_link: fragment@31 {
+		target = <&i2c_csi_dsi0>;
+		__dormant__ {
+			max9296a@48 {
+				links {
+					#address-cells = <1>;
+					#size-cells = <0>;
+					link_b_1mp1c: link@1 {
+						reg = <1>;
+						gmsl,mode = "gmsl1";
+						gmsl,data-type = <0x1e>;
+						gmsl,vc = <1>;
+						gmsl,mipi-port = <0>;
+					};
+				};
+			};
+		};
+	};
+	f_b1mp1c_cam: fragment@32 {
+		target = <&i2c_csi_dsi0>;
+		__dormant__ {
+			#address-cells = <1>;
+			#size-cells = <0>;
+			max9296a@48 {
+				ports {
+					#address-cells = <1>;
+					#size-cells = <0>;
+					port@1 {
+						reg = <1>;
+						des_in_b1mp: endpoint {
+							remote-endpoint = <&b1mp1c_ep>;
+						};
+					};
+				};
+			};
+			gmsl1mp@44 {
+				compatible = "waveshare,gmsl-1mp-camera-a";
+				reg = <0x44>;
+				status = "okay";
+				gmsl,deserializer = <&max9296a>;
+				gmsl,link = <1>;
+				port {
+					b1mp1c_ep: endpoint {
+						clock-lanes = <0>;
+						data-lanes = <1 2 3 4>;
+						link-frequencies = /bits/ 64 <300000000>;
+						remote-endpoint = <&des_in_b1mp>;
+					};
+				};
+			};
+		};
+	};
+
 	__overrides__ {
 		a-1mp = <0>, "+1+2+3";
 		a-vd56g4 = <0>, "+4+5+6";
@@ -606,6 +847,11 @@
 		a-oms-3g = <0>, "+19+20+21";
 		b-vd56g4-dual = <0>, "+22+23+24";
 		oms-dms = <0>, "+19+20+21+22+23+24";
+		a-oms-1csi = <0>, "+19+25+26+27";
+		b-vd56g4-1csi = <0>, "+25+26+28+29";
+		a-1mp-1csi = <0>, "+1+25+26+30";
+		b-1mp-1csi = <0>, "+25+26+31+32";
+		oms-dms-1csi = <0>, "+19+25+26+27+28+29";
 		a-port = <&link_a_1mp>, "gmsl,mipi-port:0",
 			 <&link_a_vd>, "gmsl,mipi-port:0",
 			 <&link_a_oms>, "gmsl,mipi-port:0";
@@ -615,7 +861,8 @@
 		a-cam0 = <&f_a1mp_csi>, "target:0=", <&csi0>,
 			 <&f_avd_csi>, "target:0=", <&csi0>,
 			 <&f_aoms_csi>, "target:0=", <&csi0>,
-			 <&f_aoms3_csi>, "target:0=", <&csi0>;
+			 <&f_aoms3_csi>, "target:0=", <&csi0>,
+			 <&f_1c_csi>, "target:0=", <&csi0>;
 		b-cam1 = <&f_b1mp_csi>, "target:0=", <&csi1>,
 			 <&f_bvd_csi>, "target:0=", <&csi1>,
 			 <&f_boms_csi>, "target:0=", <&csi1>,
@@ -636,7 +883,14 @@
 			   <&f_aoms3_link>, "target:0=", <&i2c_csi_dsi>,
 			   <&f_aoms3_cam>, "target:0=", <&i2c_csi_dsi>,
 			   <&f_bvd2_link>, "target:0=", <&i2c_csi_dsi>,
-			   <&f_bvd2_cam>, "target:0=", <&i2c_csi_dsi>;
+			   <&f_bvd2_cam>, "target:0=", <&i2c_csi_dsi>,
+			   <&f_1c_out>, "target:0=", <&i2c_csi_dsi>,
+			   <&f_aoms1c_cam>, "target:0=", <&i2c_csi_dsi>,
+			   <&f_bvd1c_link>, "target:0=", <&i2c_csi_dsi>,
+			   <&f_bvd1c_cam>, "target:0=", <&i2c_csi_dsi>,
+			   <&f_a1mp1c_cam>, "target:0=", <&i2c_csi_dsi>,
+			   <&f_b1mp1c_link>, "target:0=", <&i2c_csi_dsi>,
+			   <&f_b1mp1c_cam>, "target:0=", <&i2c_csi_dsi>;
 		dser-addr = <&max9296a>, "reg:0";
 		link-frequency = <&mipi_port_a>, "link-frequency#0",
 				 <&mipi_port_b>, "link-frequency#0",
@@ -646,6 +900,8 @@
 				 <&bvd_ep>, "link-frequencies#0",
 				 <&aoms_ep>, "link-frequencies#0",
 				 <&boms_ep>, "link-frequencies#0",
-				 <&bvd2_ep>, "link-frequencies#0";
+				 <&bvd2_ep>, "link-frequencies#0",
+				 <&a1mp1c_ep>, "link-frequencies#0",
+				 <&b1mp1c_ep>, "link-frequencies#0";
 	};
 };

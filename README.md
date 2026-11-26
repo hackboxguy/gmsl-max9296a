@@ -3,7 +3,7 @@
 Linux driver for the **MAX9296A** dual GMSL2/GMSL1 deserializer as a hub for
 camera drivers, for example on the Waveshare MAX9296-GMSL-HAT. It lets cameras
 of different types (GMSL1 and GMSL2) share one deserializer, each streaming to
-its own CSI-2 receiver.
+its own CSI-2 receiver, or both to one receiver on separate virtual channels.
 
 ```
 camera A ──GMSL link A──┐                 ┌─ MIPI port A ──> CSI-2 receiver
@@ -13,9 +13,11 @@ camera B ──GMSL link B──┘ (gmsl_max9296a) └─ MIPI port B ──> C
 
 The deserializer driver owns the chip: reset, power over coax, link mode per
 link, link enables, video pipes and DT/VC maps, MIPI ports, `CSI_OUT_EN` and
-the per-port PHY standby that starts a port. It registers no V4L2 subdev. Each
-camera driver stays the CSI-2 source towards its receiver and is a client of
-this driver through `include/gmsl_max9296a.h`.
+the per-port PHY standby that starts a port. Camera drivers are clients of
+this driver through `include/gmsl_max9296a.h`. With one receiver per camera it
+registers no V4L2 subdev and each camera is the CSI-2 source towards its
+receiver. With both cameras on one MIPI port it registers a subdev between the
+cameras and the receiver (see [One MIPI port for both cameras](#one-mipi-port-for-both-cameras)).
 
 Camera drivers using it:
 
@@ -157,6 +159,64 @@ Limits:
   data-path reset), and the GMSL1-first deferral combined with two GMSL2
   links.
 
+### One MIPI port for both cameras
+
+Both links can go out on one MIPI port, told apart by virtual channel, so two
+cameras need only one CSI-2 receiver (one FFC cable on the Pi). Give both
+links the same `gmsl,mipi-port` and distinct `gmsl,vc`, and add a `ports`
+graph to the deserializer node:
+
+```dts
+max9296a@48 {
+	...
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+		port@0 { reg = <0>; des_in_a: endpoint { remote-endpoint = <&cam_a_ep>; }; };
+		port@1 { reg = <1>; des_in_b: endpoint { remote-endpoint = <&cam_b_ep>; }; };
+		port@2 {
+			reg = <2>;
+			des_out: endpoint {
+				remote-endpoint = <&csi_ep>;
+				data-lanes = <1 2 3 4>;
+				gmsl,channels = <0 2>;	/* receiver channel of link A, link B */
+			};
+		};
+	};
+};
+```
+
+The camera endpoints point at `port@0` / `port@1` instead of a receiver. The
+driver then registers a V4L2 subdev (`gmsl_max9296a <bus>-00<addr>`): sink
+pad 0/1 = the link A/B camera, then one source pad per receiver channel in
+channel order (`gmsl,channels`, default `<0 1>`; unassigned channels get a
+placeholder pad). Each source pad reports its link's VC and data type through
+`get_frame_desc` and the camera's format; `V4L2_CID_LINK_FREQ` and
+`get_mbus_config` give the shared port's rate and lanes. `s_stream()` starts
+or stops both cameras. Without a `ports` graph nothing changes.
+
+Rules:
+- Links sharing a port need distinct `gmsl,vc` (checked for every
+  configuration), and with 8-bit video they must agree on
+  `gmsl,bpp8-double`: the port's 8-bit memory map applies to both. A
+  non-double 8-bit stream on a double-pixel port arrives as 16-bit pixels.
+- Bandwidth: the port carries both cameras (OMS + DMS at 1000 Mbps/lane x 4
+  is about 1.6 of 4 Gbit/s).
+
+On the Pi 5 (rp1-cfe):
+- Channel 1 of rp1-cfe is metadata only ("embedded"), so the overlay uses
+  `gmsl,channels = <0 2>`: link A on `rp1-cfe-csi2_ch0`, link B on
+  `rp1-cfe-csi2_ch2`.
+- rp1-cfe starts its source once all linked channels stream, so with both
+  channel links enabled the two cameras start together. With only one channel
+  link enabled the other camera still runs (its packets are dropped by the
+  receiver).
+- With both channels streaming, rp1-cfe delivers the frames in pairs: both
+  buffers carry the same timestamp, at the slower camera's rate, and a pair is
+  dropped each time the two cameras' frame starts drift past each other (OMS
+  30.24 and DMS 29.90 fps: both 29.9 fps with about one dropped pair every
+  3 s). Sequence numbers count delivered buffers only.
+
 ## Client interface
 
 ```c
@@ -280,10 +340,17 @@ one first.
 | `a-oms-3g` | OMS on link A at 3 Gbps for use with a second GMSL2 camera: re-rated from 6 Gbps, 8-bit double pixel, serializer 0x41, sensor alias 0x12, EEPROM 0x55; sensor CSI-2 lanes at 500 Mbps (`st,mipi-mbps`) |
 | `b-vd56g4-dual` | VD56G4 on link B for use with a second GMSL2 camera: serializer 0x42, sensor alias 0x11, stream 1 on pipe Y |
 | `oms-dms` | `a-oms-3g` + `b-vd56g4-dual` |
+| `a-oms-1csi`, `a-1mp-1csi` | link A camera on the shared port: MIPI port A, VC0, rp1-cfe `csi2_ch0` |
+| `b-vd56g4-1csi`, `b-1mp-1csi` | link B camera on the shared port: MIPI port A, VC1, rp1-cfe `csi2_ch2` (VD56G4: serializer 0x42, sensor 0x11, 8-bit double pixel) |
+| `oms-dms-1csi` | `a-oms-1csi` + `b-vd56g4-1csi`: both cameras through HAT CSI0 → Pi J4 only |
 | `a-port`, `b-port` | MIPI port per link: 0 = A (HAT CSI0), 1 = B (HAT CSI1); defaults A→0, B→1 |
 | `a-cam0`, `b-cam1` | route link A to Pi CAM0 / link B to Pi CAM1 instead of the default (A→CAM1, B→CAM0) |
 | `i2c-cam1` | deserializer I2C via the CAM1 connector |
 | `dser-addr`, `link-frequency` | deserializer address, CSI-2 link frequency of both ports |
+
+Pick at most one camera per link, and use either `*-1csi` parameters for both
+links or none. OMS + 1MP cannot share a port (the OMS needs 500 MHz, the 1MP
+300 MHz).
 
 `cat /sys/bus/i2c/devices/10-0048/status` shows per-link state.
 
@@ -301,8 +368,10 @@ rp1-cfe media graphs and serves each as MJPEG over HTTP, one URL per camera:
 
 In VLC: Media → Open Network Stream → the URL (Show more options → Caching
 0 ms), one window per camera. A camera streams only while its viewer is
-connected (one viewer per camera); cameras stream independently. Measured
-over gigabit Ethernet with 1MP + VD56G4 viewed together: 30 and 29.3 fps.
+connected (one viewer per camera). Cameras on their own ports stream
+independently; cameras sharing a port (`*-1csi`) start together when either
+gets a viewer and stop when both viewers are gone. Measured over gigabit
+Ethernet with 1MP + VD56G4 viewed together: 30 and 29.3 fps.
 
 On a Linux desktop, GStreamer plays it with less latency than VLC
 (`gst-plugins-good` for the source and decoder, `gst-plugins-bad` for
@@ -327,6 +396,8 @@ which fails while a compositor owns the screen.
 | 1MP (link A) + VD56G4 (link B) together | validated: each camera started and stopped 20 times while the other streamed 2100/2100 frames with no sequence gaps, both orders, after a power cycle; re-run with the two-GMSL2 changes: both together 600/450 frames, each camera started and stopped 10 times while the other streamed 1500/1500 frames, no sequence gaps |
 | OMS alone at 3 Gbps (`a-oms-3g`: re-rate, address move, aliases, double pixel) | validated: cold boot, 100/100 frames at 30.24 fps, 10/10 start/stop |
 | OMS (link A) + VD56G4 (link B) together (`oms-dms`) | validated: 3 cold boots, both streaming at once (OMS 300/300 at 30.1 fps, DMS 300/300 at 29.9 fps, no sequence gaps); each camera started and stopped 10 times while the other streamed (DMS 1500/1500 frames, no gaps) |
+| OMS + VD56G4 on one MIPI port (`oms-dms-1csi`) | validated: both streaming at once through one receiver, 600/600 frame pairs (29.9 fps, frames paired by rp1-cfe), OMS image checked; one channel linked: OMS 30.24 / DMS 29.90 fps; 10/10 start/stop of the pair; `gmsl-stream` with both viewers at about 30 fps |
+| 1MP + 1MP or 1MP + VD56G4 on one MIPI port (`a-1mp-1csi`, `b-1mp-1csi`, `b-vd56g4-1csi`) | untested (overlay only) |
 | Jetson Orin | not yet (same driver, different overlay) |
 
 ## License
