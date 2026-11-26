@@ -134,9 +134,62 @@ that has crashed.
    `-EPROBE_DEFER` while a GMSL1 link in DT is unclaimed, for at most
    `gmsl1_first_ms` (module parameter, default 10000) after probe. After that
    the driver re-attaches the deferred cameras itself. A GMSL1 camera that
-   probes after that window will not lock until the next power cycle.
+   probes after that window will not lock until the next power cycle. See [Known issues](#known-issues).
 5. **Link selection.** A GMSL1 link is reset with `LINK_CFG` selecting it (vendor
    value `0x35`). The GMSL2 link is then selected again without a reset.
+
+## Known issues
+
+### 1. A GMSL1 camera must come up before the GMSL2 camera (open, to be addressed later)
+
+**Symptom.** With a GMSL1 camera (1MP) and a GMSL2 camera (VD56G4) on the same
+MAX9296A, the order matters:
+- If the GMSL1 camera's link is brought up **after** the GMSL2 camera's driver
+  has set up its serializer and sensor, the GMSL1 link never locks
+  (`0x0bcb` bit 0 stays 0).
+- Retrying the reset (`CTRL0` one-shot), with or without `LINK_CFG` selecting
+  the GMSL1 link, doesn't help.
+- It recovers only when the cameras are power-cycled: a PoC re-pulse, or a
+  power cycle of the board.
+
+**Practical consequence.** While the GMSL2 camera is up, the GMSL1 camera can't
+be brought up again:
+- no reload of the GMSL1 camera's driver after its link went down;
+- no re-plugging it;
+- no rebinding it from scratch.
+
+Unloading and reloading `gmsl1mp` *is* fine, because `link_drop()` keeps an
+established link up. Re-pulsing PoC is not a way out: it also power-cycles the
+GMSL2 camera, which loses its firmware.
+
+**Workaround in the driver.** For up to `gmsl1_first_ms` (module parameter,
+default 10000) after the deserializer probes:
+- A GMSL2 link claim returns `-EPROBE_DEFER` while a GMSL1 link described in DT
+  is still unclaimed.
+- The GMSL2 camera's probe is retried as soon as the GMSL1 camera binds.
+- When the window ends, the driver re-attaches the deferred cameras itself.
+
+Tested: GMSL1 first, GMSL1 loaded late inside the window, and no GMSL1 camera at
+all.
+
+**Limit of the workaround.** A GMSL1 camera whose driver probes after the window
+fails until the next power cycle. Examples: a module loaded by hand later, or a
+slow boot.
+
+**Ruled out** (measured on the rig):
+- the deserializer state the GMSL2 claim leaves behind: the same register writes
+  done by hand, without the VD56G4 driver, did not stop the 1MP from locking;
+- I2C address sharing: both serializers power up at 0x40, but the MAX96701
+  isn't reachable while its link is in its default GMSL2 mode;
+- the GMSL1 serializer going to sleep: it still locked 38 s after power-on when
+  it was alone;
+- Pi-side GPIOs or regulators: the VD56G4 board setup touches none;
+- data-path reset or `LINK_CFG` selection on the deserializer.
+
+**Still unknown.** The trigger is somewhere in the VD56G4 driver's bring-up
+(MAX96717 serializer tables, sensor boot), and it hasn't been identified.
+Suspects for later: the serializer's GPIO/RCLK forwarding setup, and current
+draw on the shared PoC rail during sensor boot.
 
 ## Install (Raspberry Pi 5)
 
