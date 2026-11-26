@@ -287,6 +287,37 @@ one first.
 
 `cat /sys/bus/i2c/devices/10-0048/status` shows per-link state.
 
+### Live view over the network (`gmsl-stream`)
+
+`sudo gmsl-stream` (installed to `/usr/local/bin`) finds every camera in the
+rp1-cfe media graphs and serves each as MJPEG over HTTP, one URL per camera:
+
+| URL | camera |
+|---|---|
+| `http://<pi>:8080/oms` | OMS (VB1940), half size (1280x992) by default, `?full` for 2560x1984 (~15 fps) |
+| `http://<pi>:8080/dms` | VD56G4, 1124x1364 |
+| `http://<pi>:8080/1mp` | 1MP, 1280x960 in colour |
+| `http://<pi>:8080/` | index of the cameras found |
+
+In VLC: Media → Open Network Stream → the URL (Show more options → Caching
+0 ms), one window per camera. A camera streams only while its viewer is
+connected (one viewer per camera); cameras stream independently. Measured
+over gigabit Ethernet with 1MP + VD56G4 viewed together: 30 and 29.3 fps.
+
+On a Linux desktop, GStreamer plays it with less latency than VLC
+(`gst-plugins-good` for the source and decoder, `gst-plugins-bad` for
+`waylandsink`):
+
+```bash
+gst-launch-1.0 souphttpsrc location=http://<pi>:8080/1mp is-live=true do-timestamp=true \
+  ! multipartdemux ! jpegdec ! videoconvert ! waylandsink sync=false
+```
+
+Started over SSH, prefix it with the desktop session's
+`XDG_RUNTIME_DIR=/run/user/$(id -u) WAYLAND_DISPLAY=wayland-1` (the socket name
+in that directory); without a display, `autovideosink` falls back to `kmssink`,
+which fails while a compositor owns the screen.
+
 ## Status
 
 | configuration (Pi 5 + Waveshare HAT) | state |

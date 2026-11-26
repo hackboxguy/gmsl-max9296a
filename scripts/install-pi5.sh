@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: GPL-2.0
 #
 # Install the gmsl_max9296a deserializer driver on Raspberry Pi OS (Pi 5) via
-# DKMS, plus the ws-max9296a-hat overlay. Run from the repo root:
+# DKMS, plus the ws-max9296a-hat overlay and the gmsl-stream viewer. Run from
+# the repo root:
 #
 #   sudo ./scripts/install-pi5.sh                     # driver + overlay only
 #   sudo ./scripts/install-pi5.sh a-1mp,b-vd56g4      # also set config.txt
@@ -33,6 +34,11 @@ mkdir -p /usr/src/$PKG-"$VER"
 cp -r dkms.conf driver include /usr/src/$PKG-"$VER"/
 make -C /usr/src/$PKG-"$VER"/driver clean >/dev/null 2>&1 || true
 dkms install -m $PKG -v "$VER"
+
+# gmsl-stream: live MJPEG view of every camera for VLC (python3 + GStreamer)
+apt-get install -y python3 gstreamer1.0-tools gstreamer1.0-plugins-base \
+	gstreamer1.0-plugins-good >/dev/null
+install -m 755 scripts/gmsl-stream.py /usr/local/bin/gmsl-stream
 
 dtc -@ -q -I dts -O dtb -o /boot/firmware/overlays/ws-max9296a-hat.dtbo \
 	dts/ws-max9296a-hat-overlay.dts
