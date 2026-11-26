@@ -1,0 +1,333 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Raspberry Pi 5 + Waveshare MAX9296-GMSL-HAT: the MAX9296A (gmsl_max9296a)
+ * and one camera per GMSL link, chosen by parameters.
+ *
+ * Default routing (matches HAT CSI0 -> Pi J4 and HAT CSI1 -> Pi J3):
+ *   HAT GMSL0 = link A -> MIPI port A (HAT CSI0) -> Pi CAM/DISP1 (J4, csi1)
+ *   HAT GMSL1 = link B -> MIPI port B (HAT CSI1) -> Pi CAM/DISP0 (J3, csi0)
+ * Deserializer I2C on the CAM0 bus (i2c_csi_dsi0).
+ *
+ * Camera per link (pick at most one per link):
+ *   a-1mp, b-1mp         Waveshare GMSL-1MP-Camera-A (GMSL1, driver gmsl1mp)
+ *   a-vd56g4, b-vd56g4   VD56G4 IR camera (GMSL2 3 Gbps, driver vb56g4a)
+ * Two vd56g4 at once are not supported by this overlay (same sensor address).
+ *
+ * Other parameters:
+ *   a-port / b-port  MIPI port per link: 0 = A (HAT CSI0), 1 = B (HAT CSI1)
+ *   a-cam0           link-A camera to Pi CAM0 (J3) instead of CAM1
+ *   b-cam1           link-B camera to Pi CAM1 (J4) instead of CAM0
+ *   i2c-cam1         deserializer I2C via the CAM1 connector's bus
+ *   dser-addr        MAX9296A 7-bit address (default 0x48)
+ *   link-frequency   CSI-2 link frequency of both MIPI ports in Hz
+ *                    (default 300000000 = 600 Mbps/lane)
+ *
+ * Example: dtoverlay=ws-max9296a-hat,a-1mp,b-vd56g4
+ */
+/dts-v1/;
+/plugin/;
+
+/ {
+	compatible = "brcm,bcm2712";
+
+	/* 0: the deserializer and its MIPI ports */
+	des_frag: fragment@0 {
+		target = <&i2c_csi_dsi0>;
+		__overlay__ {
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "okay";
+
+			max9296a: max9296a@48 {
+				compatible = "gmsl,max9296a-hub";
+				reg = <0x48>;
+				status = "okay";
+				gmsl,poc-mfp = <4>;	/* HAT 12 V PoC on deserializer MFP4 */
+
+				mipi-ports {
+					#address-cells = <1>;
+					#size-cells = <0>;
+
+					mipi_port_a: mipi-port@0 {
+						reg = <0>;
+						data-lanes = <1 2 3 4>;
+						link-frequency = /bits/ 64 <300000000>;
+					};
+					mipi_port_b: mipi-port@1 {
+						reg = <1>;
+						data-lanes = <1 2 3 4>;
+						link-frequency = /bits/ 64 <300000000>;
+					};
+				};
+
+				links {
+					#address-cells = <1>;
+					#size-cells = <0>;
+				};
+			};
+		};
+	};
+
+	/* ---- link A: 1MP ---- */
+	f_a1mp_link: fragment@1 {
+		target = <&i2c_csi_dsi0>;
+		__dormant__ {
+			max9296a@48 {
+				links {
+					#address-cells = <1>;
+					#size-cells = <0>;
+					link_a_1mp: link@0 {
+						reg = <0>;
+						gmsl,mode = "gmsl1";
+						gmsl,data-type = <0x1e>;
+						gmsl,mipi-port = <0>;
+					};
+				};
+			};
+		};
+	};
+	f_a1mp_cam: fragment@2 {
+		target = <&i2c_csi_dsi0>;
+		__dormant__ {
+			#address-cells = <1>;
+			#size-cells = <0>;
+			gmsl1mp@42 {
+				compatible = "waveshare,gmsl-1mp-camera-a";
+				reg = <0x42>;
+				status = "okay";
+				gmsl,deserializer = <&max9296a>;
+				gmsl,link = <0>;
+				port {
+					a1mp_ep: endpoint {
+						clock-lanes = <0>;
+						data-lanes = <1 2 3 4>;
+						link-frequencies = /bits/ 64 <300000000>;
+						remote-endpoint = <&csi_a1mp_ep>;
+					};
+				};
+			};
+		};
+	};
+	f_a1mp_csi: fragment@3 {
+		target = <&csi1>;
+		__dormant__ {
+			status = "okay";
+			brcm,media-controller;
+			port {
+				csi_a1mp_ep: endpoint {
+					remote-endpoint = <&a1mp_ep>;
+					clock-lanes = <0>;
+					data-lanes = <1 2 3 4>;
+					clock-noncontinuous;
+				};
+			};
+		};
+	};
+
+	/* ---- link A: vd56g4 ---- */
+	f_avd_link: fragment@4 {
+		target = <&i2c_csi_dsi0>;
+		__dormant__ {
+			max9296a@48 {
+				links {
+					#address-cells = <1>;
+					#size-cells = <0>;
+					link_a_vd: link@0 {
+						reg = <0>;
+						gmsl,mode = "gmsl2";
+						gmsl,rate-gbps = <3>;
+						gmsl,stream-id = <2>;	/* MAX96717 pipe Z */
+						gmsl,pipe = <2>;	/* Z */
+						gmsl,data-type = <0x2a>;
+						gmsl,mipi-port = <0>;
+					};
+				};
+			};
+		};
+	};
+	f_avd_cam: fragment@5 {
+		target = <&i2c_csi_dsi0>;
+		__dormant__ {
+			#address-cells = <1>;
+			#size-cells = <0>;
+			vd56g4@10 {
+				compatible = "harman,vd56g4";
+				reg = <0x10>;
+				status = "okay";
+				port-index = <0>;
+				gmsl,deserializer = <&max9296a>;
+				gmsl,link = <0>;
+				port {
+					avd_ep: endpoint {
+						clock-lanes = <0>;
+						data-lanes = <1 2 3 4>;
+						link-frequencies = /bits/ 64 <300000000>;
+						remote-endpoint = <&csi_avd_ep>;
+					};
+				};
+			};
+		};
+	};
+	f_avd_csi: fragment@6 {
+		target = <&csi1>;
+		__dormant__ {
+			status = "okay";
+			brcm,media-controller;
+			port {
+				csi_avd_ep: endpoint {
+					remote-endpoint = <&avd_ep>;
+					clock-lanes = <0>;
+					data-lanes = <1 2 3 4>;
+					clock-noncontinuous;
+				};
+			};
+		};
+	};
+
+	/* ---- link B: 1MP ---- */
+	f_b1mp_link: fragment@7 {
+		target = <&i2c_csi_dsi0>;
+		__dormant__ {
+			max9296a@48 {
+				links {
+					#address-cells = <1>;
+					#size-cells = <0>;
+					link_b_1mp: link@1 {
+						reg = <1>;
+						gmsl,mode = "gmsl1";
+						gmsl,data-type = <0x1e>;
+						gmsl,mipi-port = <1>;
+					};
+				};
+			};
+		};
+	};
+	f_b1mp_cam: fragment@8 {
+		target = <&i2c_csi_dsi0>;
+		__dormant__ {
+			#address-cells = <1>;
+			#size-cells = <0>;
+			gmsl1mp@44 {
+				compatible = "waveshare,gmsl-1mp-camera-a";
+				reg = <0x44>;
+				status = "okay";
+				gmsl,deserializer = <&max9296a>;
+				gmsl,link = <1>;
+				port {
+					b1mp_ep: endpoint {
+						clock-lanes = <0>;
+						data-lanes = <1 2 3 4>;
+						link-frequencies = /bits/ 64 <300000000>;
+						remote-endpoint = <&csi_b1mp_ep>;
+					};
+				};
+			};
+		};
+	};
+	f_b1mp_csi: fragment@9 {
+		target = <&csi0>;
+		__dormant__ {
+			status = "okay";
+			brcm,media-controller;
+			port {
+				csi_b1mp_ep: endpoint {
+					remote-endpoint = <&b1mp_ep>;
+					clock-lanes = <0>;
+					data-lanes = <1 2 3 4>;
+					clock-noncontinuous;
+				};
+			};
+		};
+	};
+
+	/* ---- link B: vd56g4 ---- */
+	f_bvd_link: fragment@10 {
+		target = <&i2c_csi_dsi0>;
+		__dormant__ {
+			max9296a@48 {
+				links {
+					#address-cells = <1>;
+					#size-cells = <0>;
+					link_b_vd: link@1 {
+						reg = <1>;
+						gmsl,mode = "gmsl2";
+						gmsl,rate-gbps = <3>;
+						gmsl,stream-id = <2>;	/* MAX96717 pipe Z */
+						gmsl,pipe = <2>;	/* Z */
+						gmsl,data-type = <0x2a>;
+						gmsl,mipi-port = <1>;
+					};
+				};
+			};
+		};
+	};
+	f_bvd_cam: fragment@11 {
+		target = <&i2c_csi_dsi0>;
+		__dormant__ {
+			#address-cells = <1>;
+			#size-cells = <0>;
+			vd56g4@10 {
+				compatible = "harman,vd56g4";
+				reg = <0x10>;
+				status = "okay";
+				port-index = <0>;
+				gmsl,deserializer = <&max9296a>;
+				gmsl,link = <1>;
+				port {
+					bvd_ep: endpoint {
+						clock-lanes = <0>;
+						data-lanes = <1 2 3 4>;
+						link-frequencies = /bits/ 64 <300000000>;
+						remote-endpoint = <&csi_bvd_ep>;
+					};
+				};
+			};
+		};
+	};
+	f_bvd_csi: fragment@12 {
+		target = <&csi0>;
+		__dormant__ {
+			status = "okay";
+			brcm,media-controller;
+			port {
+				csi_bvd_ep: endpoint {
+					remote-endpoint = <&bvd_ep>;
+					clock-lanes = <0>;
+					data-lanes = <1 2 3 4>;
+					clock-noncontinuous;
+				};
+			};
+		};
+	};
+
+	__overrides__ {
+		a-1mp = <0>, "+1+2+3";
+		a-vd56g4 = <0>, "+4+5+6";
+		b-1mp = <0>, "+7+8+9";
+		b-vd56g4 = <0>, "+10+11+12";
+		a-port = <&link_a_1mp>, "gmsl,mipi-port:0",
+			 <&link_a_vd>, "gmsl,mipi-port:0";
+		b-port = <&link_b_1mp>, "gmsl,mipi-port:0",
+			 <&link_b_vd>, "gmsl,mipi-port:0";
+		a-cam0 = <&f_a1mp_csi>, "target:0=", <&csi0>,
+			 <&f_avd_csi>, "target:0=", <&csi0>;
+		b-cam1 = <&f_b1mp_csi>, "target:0=", <&csi1>,
+			 <&f_bvd_csi>, "target:0=", <&csi1>;
+		i2c-cam1 = <&des_frag>, "target:0=", <&i2c_csi_dsi>,
+			   <&f_a1mp_link>, "target:0=", <&i2c_csi_dsi>,
+			   <&f_a1mp_cam>, "target:0=", <&i2c_csi_dsi>,
+			   <&f_avd_link>, "target:0=", <&i2c_csi_dsi>,
+			   <&f_avd_cam>, "target:0=", <&i2c_csi_dsi>,
+			   <&f_b1mp_link>, "target:0=", <&i2c_csi_dsi>,
+			   <&f_b1mp_cam>, "target:0=", <&i2c_csi_dsi>,
+			   <&f_bvd_link>, "target:0=", <&i2c_csi_dsi>,
+			   <&f_bvd_cam>, "target:0=", <&i2c_csi_dsi>;
+		dser-addr = <&max9296a>, "reg:0";
+		link-frequency = <&mipi_port_a>, "link-frequency#0",
+				 <&mipi_port_b>, "link-frequency#0",
+				 <&a1mp_ep>, "link-frequencies#0",
+				 <&avd_ep>, "link-frequencies#0",
+				 <&b1mp_ep>, "link-frequencies#0",
+				 <&bvd_ep>, "link-frequencies#0";
+	};
+};
