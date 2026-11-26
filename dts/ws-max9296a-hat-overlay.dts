@@ -11,7 +11,10 @@
  * Camera per link (pick at most one per link):
  *   a-1mp, b-1mp         Waveshare GMSL-1MP-Camera-A (GMSL1, driver gmsl1mp)
  *   a-vd56g4, b-vd56g4   VD56G4 IR camera (GMSL2 3 Gbps, driver vb56g4a)
- * Two vd56g4 at once are not supported by this overlay (same sensor address).
+ *   a-oms, b-oms         OMS camera, VB1940 IR mode (GMSL2 6 Gbps, driver vb1940);
+ *                        sets its MIPI port to 1000 Mbps/lane (500 MHz)
+ * Two GMSL2 cameras of these types at once are not supported by this overlay
+ * (same sensor/serializer addresses; the MAX9296A has one GMSL2 rate).
  *
  * Other parameters:
  *   a-port / b-port  MIPI port per link: 0 = A (HAT CSI0), 1 = B (HAT CSI1)
@@ -300,19 +303,165 @@
 		};
 	};
 
+	/* ---- link A: OMS (VB1940) ---- */
+	f_aoms_link: fragment@13 {
+		target = <&i2c_csi_dsi0>;
+		__dormant__ {
+			max9296a@48 {
+				/* VB1940 IR at 2560x1984@30 overflows pipe Z's line
+				 * memory at 600 Mbps/lane (lines lost): run this port at
+				 * 1000 Mbps/lane (link-frequency 500 MHz). */
+				mipi-ports {
+					#address-cells = <1>;
+					#size-cells = <0>;
+					mipi-port@0 {
+						link-frequency = /bits/ 64 <500000000>;
+					};
+				};
+				links {
+					#address-cells = <1>;
+					#size-cells = <0>;
+					link_a_oms: link@0 {
+						reg = <0>;
+						gmsl,mode = "gmsl2";
+						gmsl,rate-gbps = <6>;
+						gmsl,stream-id = <2>;	/* MAX9295A pipe Z */
+						gmsl,pipe = <2>;	/* Z */
+						gmsl,data-type = <0x2a>;	/* IR mode: RAW8 */
+						gmsl,mipi-port = <0>;
+					};
+				};
+			};
+		};
+	};
+	f_aoms_cam: fragment@14 {
+		target = <&i2c_csi_dsi0>;
+		__dormant__ {
+			#address-cells = <1>;
+			#size-cells = <0>;
+			vb1940@10 {
+				compatible = "harman,vb1940";
+				reg = <0x10>;
+				status = "okay";
+				port-index = <0>;
+				gmsl,deserializer = <&max9296a>;
+				gmsl,link = <0>;
+				port {
+					aoms_ep: endpoint {
+						clock-lanes = <0>;
+						data-lanes = <1 2 3 4>;
+						link-frequencies = /bits/ 64 <500000000>;
+						remote-endpoint = <&csi_aoms_ep>;
+					};
+				};
+			};
+		};
+	};
+	f_aoms_csi: fragment@15 {
+		target = <&csi1>;
+		__dormant__ {
+			status = "okay";
+			brcm,media-controller;
+			port {
+				csi_aoms_ep: endpoint {
+					remote-endpoint = <&aoms_ep>;
+					clock-lanes = <0>;
+					data-lanes = <1 2 3 4>;
+					clock-noncontinuous;
+				};
+			};
+		};
+	};
+
+	/* ---- link B: OMS (VB1940) ---- */
+	f_boms_link: fragment@16 {
+		target = <&i2c_csi_dsi0>;
+		__dormant__ {
+			max9296a@48 {
+				/* VB1940 IR at 2560x1984@30 overflows pipe Z's line
+				 * memory at 600 Mbps/lane (lines lost): run this port at
+				 * 1000 Mbps/lane (link-frequency 500 MHz). */
+				mipi-ports {
+					#address-cells = <1>;
+					#size-cells = <0>;
+					mipi-port@1 {
+						link-frequency = /bits/ 64 <500000000>;
+					};
+				};
+				links {
+					#address-cells = <1>;
+					#size-cells = <0>;
+					link_b_oms: link@1 {
+						reg = <1>;
+						gmsl,mode = "gmsl2";
+						gmsl,rate-gbps = <6>;
+						gmsl,stream-id = <2>;	/* MAX9295A pipe Z */
+						gmsl,pipe = <2>;	/* Z */
+						gmsl,data-type = <0x2a>;	/* IR mode: RAW8 */
+						gmsl,mipi-port = <1>;
+					};
+				};
+			};
+		};
+	};
+	f_boms_cam: fragment@17 {
+		target = <&i2c_csi_dsi0>;
+		__dormant__ {
+			#address-cells = <1>;
+			#size-cells = <0>;
+			vb1940@10 {
+				compatible = "harman,vb1940";
+				reg = <0x10>;
+				status = "okay";
+				port-index = <0>;
+				gmsl,deserializer = <&max9296a>;
+				gmsl,link = <1>;
+				port {
+					boms_ep: endpoint {
+						clock-lanes = <0>;
+						data-lanes = <1 2 3 4>;
+						link-frequencies = /bits/ 64 <500000000>;
+						remote-endpoint = <&csi_boms_ep>;
+					};
+				};
+			};
+		};
+	};
+	f_boms_csi: fragment@18 {
+		target = <&csi0>;
+		__dormant__ {
+			status = "okay";
+			brcm,media-controller;
+			port {
+				csi_boms_ep: endpoint {
+					remote-endpoint = <&boms_ep>;
+					clock-lanes = <0>;
+					data-lanes = <1 2 3 4>;
+					clock-noncontinuous;
+				};
+			};
+		};
+	};
+
 	__overrides__ {
 		a-1mp = <0>, "+1+2+3";
 		a-vd56g4 = <0>, "+4+5+6";
 		b-1mp = <0>, "+7+8+9";
 		b-vd56g4 = <0>, "+10+11+12";
+		a-oms = <0>, "+13+14+15";
+		b-oms = <0>, "+16+17+18";
 		a-port = <&link_a_1mp>, "gmsl,mipi-port:0",
-			 <&link_a_vd>, "gmsl,mipi-port:0";
+			 <&link_a_vd>, "gmsl,mipi-port:0",
+			 <&link_a_oms>, "gmsl,mipi-port:0";
 		b-port = <&link_b_1mp>, "gmsl,mipi-port:0",
-			 <&link_b_vd>, "gmsl,mipi-port:0";
+			 <&link_b_vd>, "gmsl,mipi-port:0",
+			 <&link_b_oms>, "gmsl,mipi-port:0";
 		a-cam0 = <&f_a1mp_csi>, "target:0=", <&csi0>,
-			 <&f_avd_csi>, "target:0=", <&csi0>;
+			 <&f_avd_csi>, "target:0=", <&csi0>,
+			 <&f_aoms_csi>, "target:0=", <&csi0>;
 		b-cam1 = <&f_b1mp_csi>, "target:0=", <&csi1>,
-			 <&f_bvd_csi>, "target:0=", <&csi1>;
+			 <&f_bvd_csi>, "target:0=", <&csi1>,
+			 <&f_boms_csi>, "target:0=", <&csi1>;
 		i2c-cam1 = <&des_frag>, "target:0=", <&i2c_csi_dsi>,
 			   <&f_a1mp_link>, "target:0=", <&i2c_csi_dsi>,
 			   <&f_a1mp_cam>, "target:0=", <&i2c_csi_dsi>,
@@ -321,13 +470,19 @@
 			   <&f_b1mp_link>, "target:0=", <&i2c_csi_dsi>,
 			   <&f_b1mp_cam>, "target:0=", <&i2c_csi_dsi>,
 			   <&f_bvd_link>, "target:0=", <&i2c_csi_dsi>,
-			   <&f_bvd_cam>, "target:0=", <&i2c_csi_dsi>;
+			   <&f_bvd_cam>, "target:0=", <&i2c_csi_dsi>,
+			   <&f_aoms_link>, "target:0=", <&i2c_csi_dsi>,
+			   <&f_aoms_cam>, "target:0=", <&i2c_csi_dsi>,
+			   <&f_boms_link>, "target:0=", <&i2c_csi_dsi>,
+			   <&f_boms_cam>, "target:0=", <&i2c_csi_dsi>;
 		dser-addr = <&max9296a>, "reg:0";
 		link-frequency = <&mipi_port_a>, "link-frequency#0",
 				 <&mipi_port_b>, "link-frequency#0",
 				 <&a1mp_ep>, "link-frequencies#0",
 				 <&avd_ep>, "link-frequencies#0",
 				 <&b1mp_ep>, "link-frequencies#0",
-				 <&bvd_ep>, "link-frequencies#0";
+				 <&bvd_ep>, "link-frequencies#0",
+				 <&aoms_ep>, "link-frequencies#0",
+				 <&boms_ep>, "link-frequencies#0";
 	};
 };
