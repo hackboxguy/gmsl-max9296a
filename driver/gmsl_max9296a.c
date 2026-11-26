@@ -34,6 +34,7 @@
 #include <linux/property.h>
 #include <linux/slab.h>
 #include <linux/sysfs.h>
+#include <linux/workqueue.h>
 
 #include "gmsl_max9296a.h"
 
@@ -83,6 +84,19 @@
 #define  PIPE_DPHY_DEST		0x22
 
 #define DELAY_MS		200	/* settle time used by the vendor sequence */
+#define MAX_DEFERRED		4
+
+/*
+ * Mixed GMSL1 + GMSL2 cameras: a GMSL1 camera only links up if it comes up
+ * before a GMSL2 camera is brought up (measured with the 1MP + VD56G4 on the
+ * Waveshare HAT: after the GMSL2 camera's bring-up the GMSL1 serializer needs
+ * a power cycle). So GMSL2 claims are deferred until every GMSL1 link in DT
+ * is up, for at most this long after probe; then they go ahead anyway.
+ */
+static unsigned int gmsl1_first_ms = 10000;
+module_param(gmsl1_first_ms, uint, 0644);
+MODULE_PARM_DESC(gmsl1_first_ms,
+		 "ms after probe during which GMSL2 links wait for GMSL1 links to come up first");
 
 struct gmsl_des_link {
 	struct gmsl_des_link_info info;
@@ -106,6 +120,9 @@ struct gmsl_des {
 	u32 poc_mfp;			/* deserializer MFP pin used for PoC, or ~0 */
 	u8 links_enabled;		/* REG_GMSL1_EN shadow */
 	bool ready;
+	unsigned long probe_jiffies;
+	struct delayed_work retry_work;	/* re-attach deferred GMSL2 clients */
+	struct device *deferred[MAX_DEFERRED];
 };
 
 /* ------------------------------------------------------------------ */
@@ -382,23 +399,33 @@ static unsigned int des_n_gmsl2(struct gmsl_des *des)
 	return n;
 }
 
-/* CTRL0 for a data-path reset, derived from the GMSL2 links in DT. */
-static u8 des_ctrl0(struct gmsl_des *des)
+/*
+ * CTRL0 link selection (LINK_CFG) for the GMSL2 link(s) in DT, without the
+ * data-path reset bit: 1 = link A, 2 = link B, 3 = both (untested here).
+ * With no GMSL2 link, the vendor GMSL1 value (AUTO_LINK, LINK_CFG=1).
+ */
+static u8 des_ctrl0_gmsl2(struct gmsl_des *des)
+{
+	unsigned int l;
+	u8 cfg = 0;
+
+	for (l = 0; l < GMSL_DES_NUM_LINKS; l++)
+		if (des->links[l].present &&
+		    des->links[l].info.mode == GMSL_DES_MODE_GMSL2)
+			cfg |= l + 1;
+	if (!cfg)
+		return CTRL0_AUTO_LINK | CTRL0_REG_ENABLE | 1;
+	return CTRL0_REG_ENABLE | cfg;
+}
+
+static bool des_any_up(struct gmsl_des *des, enum gmsl_des_mode mode)
 {
 	unsigned int l;
 
-	switch (des_n_gmsl2(des)) {
-	case 0:		/* all GMSL1: vendor value */
-		return CTRL0_RESET_ONESHOT | CTRL0_AUTO_LINK | CTRL0_REG_ENABLE | 1;
-	case 1:		/* single GMSL2 link, selected by hand */
-		for (l = 0; l < GMSL_DES_NUM_LINKS; l++)
-			if (des->links[l].present &&
-			    des->links[l].info.mode == GMSL_DES_MODE_GMSL2)
-				break;
-		return CTRL0_RESET_ONESHOT | CTRL0_REG_ENABLE | (l + 1);
-	default:	/* two GMSL2 links (untested) */
-		return CTRL0_RESET_ONESHOT | CTRL0_REG_ENABLE | 3;
-	}
+	for (l = 0; l < GMSL_DES_NUM_LINKS; l++)
+		if (des->links[l].up && des->links[l].info.mode == mode)
+			return true;
+	return false;
 }
 
 static int des_link_lock(struct gmsl_des *des, u32 l, u8 *v)
@@ -507,8 +534,24 @@ static int des_link_configure(struct gmsl_des *des, u32 l,
 		return ret;
 
 	des->links_enabled |= BIT(l);
-	ret = des_write(des, REG_GMSL1_EN, des->links_enabled) ?:
-	      des_write(des, REG_CTRL0, des_ctrl0(des));
+	ret = des_write(des, REG_GMSL1_EN, des->links_enabled);
+	if (ret)
+		return ret;
+
+	/*
+	 * Measured on the HAT: a GMSL1 link only locks after a data-path reset
+	 * done while LINK_CFG does not select an already running GMSL2 link
+	 * (vendor GMSL1 value: AUTO_LINK, LINK_CFG = this link); a GMSL2 link
+	 * then comes up by selecting it again, without another reset. A GMSL2
+	 * link brought up while a GMSL1 link runs needs no reset either.
+	 */
+	if (li->mode == GMSL_DES_MODE_GMSL1)
+		ret = des_write(des, REG_CTRL0, CTRL0_RESET_ONESHOT |
+				CTRL0_AUTO_LINK | CTRL0_REG_ENABLE | (l + 1));
+	else if (des_any_up(des, GMSL_DES_MODE_GMSL1))
+		ret = des_write(des, REG_CTRL0, des_ctrl0_gmsl2(des));
+	else
+		ret = des_write(des, REG_CTRL0, CTRL0_RESET_ONESHOT | des_ctrl0_gmsl2(des));
 	if (ret)
 		return ret;
 	msleep(DELAY_MS);
@@ -519,7 +562,12 @@ static int des_link_configure(struct gmsl_des *des, u32 l,
 			'A' + l, li->mode == GMSL_DES_MODE_GMSL1 ? "GMSL1" : "GMSL2");
 		return ret;
 	}
-	/* the data-path reset also re-trains links that were already up */
+	if (li->mode == GMSL_DES_MODE_GMSL1 && des_n_gmsl2(des)) {
+		ret = des_write(des, REG_CTRL0, des_ctrl0_gmsl2(des));
+		if (ret)
+			return ret;
+	}
+	/* a data-path reset or reselect re-trains links that were already up */
 	for (o = 0; o < GMSL_DES_NUM_LINKS; o++)
 		if (o != l && des->links[o].up && des_wait_lock(des, o, timeout_ms))
 			dev_warn(des->dev, "link %c: no lock after link %c came up\n",
@@ -569,6 +617,52 @@ static int op_link_info(struct gmsl_des *des, u32 l, struct gmsl_des_link_info *
 	return 0;
 }
 
+static bool des_gmsl1_pending(struct gmsl_des *des)
+{
+	unsigned int l;
+
+	for (l = 0; l < GMSL_DES_NUM_LINKS; l++)
+		if (des->links[l].present && !des->links[l].up &&
+		    des->links[l].info.mode == GMSL_DES_MODE_GMSL1)
+			return true;
+	return false;
+}
+
+/* Remember a deferred client so retry_work can re-attach it. */
+static void des_note_deferred(struct gmsl_des *des, struct device *client)
+{
+	unsigned int i;
+
+	for (i = 0; i < MAX_DEFERRED; i++)
+		if (des->deferred[i] == client)
+			return;
+	for (i = 0; i < MAX_DEFERRED; i++)
+		if (!des->deferred[i]) {
+			des->deferred[i] = get_device(client);
+			return;
+		}
+}
+
+static void des_retry_work(struct work_struct *work)
+{
+	struct gmsl_des *des = container_of(to_delayed_work(work), struct gmsl_des,
+					    retry_work);
+	struct device *dev;
+	unsigned int i;
+
+	for (i = 0; i < MAX_DEFERRED; i++) {
+		mutex_lock(&des->lock);
+		dev = des->deferred[i];
+		des->deferred[i] = NULL;
+		mutex_unlock(&des->lock);
+		if (!dev)
+			continue;
+		if (!dev->driver)
+			device_attach(dev);
+		put_device(dev);
+	}
+}
+
 static int op_link_claim(struct gmsl_des *des, u32 l, struct device *client,
 			 const struct gmsl_des_gmsl1_cfg *g1, unsigned int timeout_ms)
 {
@@ -582,6 +676,19 @@ static int op_link_claim(struct gmsl_des *des, u32 l, struct device *client,
 	if (link->info.mode == GMSL_DES_MODE_GMSL1 && !g1) {
 		dev_err(client, "link %c is GMSL1: camera must pass its GMSL1 settings\n", 'A' + l);
 		return -EINVAL;
+	}
+
+	if (link->info.mode == GMSL_DES_MODE_GMSL2) {
+		mutex_lock(&des->lock);
+		if (des_gmsl1_pending(des) &&
+		    time_before(jiffies, des->probe_jiffies + msecs_to_jiffies(gmsl1_first_ms))) {
+			des_note_deferred(des, client);
+			mutex_unlock(&des->lock);
+			dev_info(client, "link %c (GMSL2) waits for the GMSL1 link(s) to come up first\n",
+				 'A' + l);
+			return -EPROBE_DEFER;
+		}
+		mutex_unlock(&des->lock);
 	}
 
 	mutex_lock(&des->claim_lock);
@@ -755,6 +862,7 @@ static int des_probe(struct i2c_client *i2c)
 	des->dev = dev;
 	mutex_init(&des->lock);
 	mutex_init(&des->claim_lock);
+	INIT_DELAYED_WORK(&des->retry_work, des_retry_work);
 	i2c_set_clientdata(i2c, des);
 
 	ret = des_parse_dt(des);
@@ -779,7 +887,11 @@ static int des_probe(struct i2c_client *i2c)
 		 des->links[0].present ? (des->links[0].info.mode == GMSL_DES_MODE_GMSL1 ? "A:gmsl1 " : "A:gmsl2 ") : "",
 		 des->links[1].present ? (des->links[1].info.mode == GMSL_DES_MODE_GMSL1 ? "B:gmsl1" : "B:gmsl2") : "",
 		 des->port_present[0] ? "A " : "", des->port_present[1] ? "B" : "");
+	des->probe_jiffies = jiffies;
 	WRITE_ONCE(des->ready, true);
+	if (des_gmsl1_pending(des))
+		schedule_delayed_work(&des->retry_work,
+				      msecs_to_jiffies(gmsl1_first_ms) + 1);
 	return 0;
 }
 
@@ -788,6 +900,8 @@ static void des_remove(struct i2c_client *i2c)
 	struct gmsl_des *des = i2c_get_clientdata(i2c);
 
 	WRITE_ONCE(des->ready, false);
+	cancel_delayed_work_sync(&des->retry_work);
+	des_retry_work(&des->retry_work.work);	/* drops remaining references */
 	device_remove_file(&i2c->dev, &dev_attr_status);
 	/* clients are unbound first (device links); quiesce the outputs */
 	des_update(des, REG_MIPI_PHY2, 0xf0, 0x00);
