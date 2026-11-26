@@ -397,8 +397,9 @@ static int des_parse_graph(struct gmsl_des *des)
 	n = of_property_count_u32_elems(ep, "gmsl,channels");
 	if (n > 0 && (n != GMSL_DES_NUM_LINKS ||
 		      of_property_read_u32_array(ep, "gmsl,channels", ch, n))) {
+		dev_err(dev, "%pOF: gmsl,channels needs one entry per link\n", ep);
 		of_node_put(ep);
-		return dev_err_probe(dev, -EINVAL, "%pOF: gmsl,channels needs one entry per link\n", ep);
+		return -EINVAL;
 	}
 	of_node_put(ep);
 	if (ch[0] >= DES_MAX_CHANNELS || ch[1] >= DES_MAX_CHANNELS || ch[0] == ch[1])
@@ -1385,9 +1386,15 @@ EXPORT_SYMBOL_GPL(gmsl_max9296a_ops);
  * Source pads are in receiver channel order (gmsl,channels; unassigned ones
  * are placeholders). Each source pad reports its link's VC and data type in
  * get_frame_desc and the camera's format; LINK_FREQ is the shared port's.
- * s_stream() starts or stops every camera behind it: the receiver starts
- * its source once, when all of its linked channels stream, so the cameras
- * on a shared port start and stop together.
+ * s_stream() starts or stops the cameras behind it whose receiver channel is
+ * in use. The receiver starts its source once, when all of its linked
+ * channels stream, so the cameras on a shared port start and stop together.
+ *
+ * Restarting one receiver channel while the other streams is not supported:
+ * rp1-cfe then resets its D-PHY under the running port and calls s_stream(1)
+ * again, which the V4L2 core refuses (WARN) before it reaches this driver, so
+ * the port cannot be restarted from here and both channels stall. Stop both
+ * channels and start them again. Stop streaming before unbinding a camera.
  */
 struct des_asc {
 	struct v4l2_async_connection base;
@@ -1410,18 +1417,21 @@ static int des_pad_link(struct gmsl_des *des, unsigned int pad)
 	return des->chan_link[pad];
 }
 
-/* The camera of @pad's link and its source pad; -EPIPE if not bound yet. */
+/*
+ * The camera of @pad's link and its source pad; -EPIPE if not bound yet.
+ * Called with sd_lock held, kept across the call into the camera (unbind
+ * takes sd_lock too).
+ */
 static int des_pad_cam(struct gmsl_des *des, unsigned int pad,
 		       struct v4l2_subdev **cam, unsigned int *cam_pad)
 {
 	int l = des_pad_link(des, pad);
 
+	lockdep_assert_held(&des->sd_lock);
 	if (l < 0)
 		return l;
-	mutex_lock(&des->sd_lock);
 	*cam = des->cam[l];
 	*cam_pad = des->cam_pad[l];
-	mutex_unlock(&des->sd_lock);
 	return *cam ? 0 : -EPIPE;
 }
 
@@ -1433,17 +1443,20 @@ static int des_sd_get_fmt(struct v4l2_subdev *sd, struct v4l2_subdev_state *stat
 	struct v4l2_subdev *cam;
 	int ret;
 
-	ret = des_pad_cam(des, fmt->pad, &cam, &f.pad);
-	if (ret)
-		return ret;
-	ret = v4l2_subdev_call_state_active(cam, pad, get_fmt, &f);
+	mutex_lock(&des->sd_lock);
+	ret = des_pad_cam(des, fmt->pad, &cam, &f.pad) ?:
+	      v4l2_subdev_call_state_active(cam, pad, get_fmt, &f);
+	mutex_unlock(&des->sd_lock);
 	if (ret)
 		return ret;
 	fmt->format = f.format;
 	return 0;
 }
 
-/* Formats are the camera's: an active set goes to it, a try set is answered with it. */
+/*
+ * Formats are the camera's, with no state of this subdev: an active set goes
+ * to the camera, a try set is answered with the active format (tries nothing).
+ */
 static int des_sd_set_fmt(struct v4l2_subdev *sd, struct v4l2_subdev_state *state,
 			  struct v4l2_subdev_format *fmt)
 {
@@ -1454,11 +1467,11 @@ static int des_sd_set_fmt(struct v4l2_subdev *sd, struct v4l2_subdev_state *stat
 
 	if (fmt->which == V4L2_SUBDEV_FORMAT_TRY)
 		return des_sd_get_fmt(sd, state, fmt);
-	ret = des_pad_cam(des, fmt->pad, &cam, &f.pad);
-	if (ret)
-		return ret;
 	f.format = fmt->format;
-	ret = v4l2_subdev_call_state_active(cam, pad, set_fmt, &f);
+	mutex_lock(&des->sd_lock);
+	ret = des_pad_cam(des, fmt->pad, &cam, &f.pad) ?:
+	      v4l2_subdev_call_state_active(cam, pad, set_fmt, &f);
+	mutex_unlock(&des->sd_lock);
 	if (ret)
 		return ret;
 	fmt->format = f.format;
@@ -1475,10 +1488,10 @@ static int des_sd_enum_mbus_code(struct v4l2_subdev *sd, struct v4l2_subdev_stat
 	struct v4l2_subdev *cam;
 	int ret;
 
-	ret = des_pad_cam(des, code->pad, &cam, &c.pad);
-	if (ret)
-		return ret;
-	ret = v4l2_subdev_call_state_active(cam, pad, enum_mbus_code, &c);
+	mutex_lock(&des->sd_lock);
+	ret = des_pad_cam(des, code->pad, &cam, &c.pad) ?:
+	      v4l2_subdev_call_state_active(cam, pad, enum_mbus_code, &c);
+	mutex_unlock(&des->sd_lock);
 	if (ret)
 		return ret;
 	code->code = c.code;
@@ -1506,6 +1519,10 @@ static int des_sd_get_frame_desc(struct v4l2_subdev *sd, unsigned int pad,
 	return 0;
 }
 
+/*
+ * Any pad: one port carries everything, and rp1-cfe asks on pad 0 (a sink
+ * pad here) for the lanes.
+ */
 static int des_sd_get_mbus_config(struct v4l2_subdev *sd, unsigned int pad,
 				  struct v4l2_mbus_config *cfg)
 {
@@ -1532,13 +1549,49 @@ static void des_sd_stop(struct gmsl_des *des)
 }
 
 /*
- * Start every bound camera. A camera that fails to start is logged and left
- * out (the other one may be all the receiver streams); fail if none starts.
+ * Is link @l's receiver channel in use? Our source pad always has its
+ * (immutable) link to the receiver; whether that channel goes anywhere is
+ * on the receiver's side. For a receiver laid out like rp1-cfe's csi2 (N sink
+ * pads, then N source pads in the same order) that is the link from its
+ * matching source pad; for any other receiver assume it is in use.
+ */
+static bool des_sd_link_used(struct gmsl_des *des, u32 l)
+{
+	struct media_pad *rx_in, *rx_out;
+	struct media_entity *rx;
+	unsigned int c, i, n_sinks = 0;
+
+	for (c = 0; c < des->n_channels; c++)
+		if (des->chan_link[c] == l)
+			break;
+	if (c == des->n_channels)
+		return false;
+	rx_in = media_pad_remote_pad_first(&des->pads[DES_PAD_SOURCE(c)]);
+	if (!rx_in)
+		return false;
+	rx = rx_in->entity;
+	for (i = 0; i < rx->num_pads; i++)
+		if (rx->pads[i].flags & MEDIA_PAD_FL_SINK)
+			n_sinks++;
+	if (rx->num_pads != 2 * n_sinks)
+		return true;
+	for (i = 0; i < n_sinks; i++)
+		if (!(rx->pads[i].flags & MEDIA_PAD_FL_SINK) ||
+		    !(rx->pads[n_sinks + i].flags & MEDIA_PAD_FL_SOURCE))
+			return true;
+	rx_out = &rx->pads[n_sinks + rx_in->index];
+	return media_pad_remote_pad_first(rx_out) != NULL;
+}
+
+/*
+ * Start the cameras whose receiver channel is in use (the receiver drops the
+ * other's packets anyway). One failing fails the stream: its channel would
+ * never deliver and, as the receiver pairs its channels, stall the other.
  */
 static int des_sd_s_stream(struct v4l2_subdev *sd, int enable)
 {
 	struct gmsl_des *des = sd_to_des(sd);
-	int ret = 0, err = -ENOLINK;
+	int ret = 0;
 	u32 l;
 
 	mutex_lock(&des->sd_lock);
@@ -1546,21 +1599,26 @@ static int des_sd_s_stream(struct v4l2_subdev *sd, int enable)
 		des_sd_stop(des);
 		goto out;
 	}
-	if (des->cam_streaming)		/* the receiver restarts its source per node */
+	if (des->cam_streaming)
 		goto out;
 	for (l = 0; l < GMSL_DES_NUM_LINKS; l++) {
-		if (!des->cam[l])
+		if (!des_sd_link_used(des, l))
 			continue;
+		if (!des->cam[l]) {
+			dev_err(des->dev, "link %c: channel in use but no camera bound\n", 'A' + l);
+			ret = -EPIPE;
+			break;
+		}
 		ret = v4l2_subdev_call(des->cam[l], video, s_stream, 1);
 		if (ret) {
 			dev_err(des->dev, "link %c: camera %s did not start (%d)\n",
 				'A' + l, des->cam[l]->name, ret);
-			err = ret;
-			continue;
+			break;
 		}
 		des->cam_streaming |= BIT(l);
 	}
-	ret = des->cam_streaming ? 0 : err;
+	if (ret)
+		des_sd_stop(des);
 out:
 	mutex_unlock(&des->sd_lock);
 	return ret;
@@ -1710,9 +1768,9 @@ err_ctrls:
 
 static void des_sd_unregister(struct gmsl_des *des)
 {
-	v4l2_async_unregister_subdev(&des->sd);
 	v4l2_async_nf_unregister(&des->nf);
 	v4l2_async_nf_cleanup(&des->nf);
+	v4l2_async_unregister_subdev(&des->sd);
 	v4l2_ctrl_handler_free(&des->ctrls);
 	media_entity_cleanup(&des->sd.entity);
 }

@@ -23,8 +23,12 @@
  * The two cameras start and stop together. Pick one per link:
  *   a-oms-1csi, a-1mp-1csi        link A camera
  *   b-vd56g4-1csi, b-1mp-1csi     link B camera
- *   oms-dms-1csi                  = a-oms-1csi + b-vd56g4-1csi
+ *   oms-dms-1csi                  OMS + VD56G4 (VD56G4 in 8-bit double pixel
+ *                                 to match the OMS; a-oms-1csi,b-vd56g4-1csi
+ *                                 fails probe for that reason)
  * (OMS + 1MP is not possible on one port: 500 vs 300 MHz.)
+ * Stop and start both cameras' video nodes together: restarting one while
+ * the other streams stalls both (rp1-cfe).
  * Other pairs of GMSL2 cameras need the same treatment (distinct serializer
  * addresses and sensor aliases, one GMSL2 rate).
  *
@@ -686,7 +690,11 @@
 			};
 		};
 	};
-	/* VD56G4 on link B, VC1 on port A; 8-bit double pixel like the OMS */
+	/*
+	 * VD56G4 on link B, VC1 on port A. Plain 8-bit here (next to a 1MP, as
+	 * in the separate-port mixed setup); fragment 33 is the 8-bit double
+	 * pixel variant that the OMS needs on its port.
+	 */
 	f_bvd1c_link: fragment@28 {
 		target = <&i2c_csi_dsi0>;
 		__dormant__ {
@@ -703,7 +711,6 @@
 						gmsl,ser-pipe = <2>;	/* MAX96717 pipe Z */
 						gmsl,stream-id = <1>;
 						gmsl,pipe = <1>;	/* Y */
-						gmsl,bpp8-double;
 						gmsl,data-type = <0x2a>;
 						gmsl,vc = <1>;
 						gmsl,mipi-port = <0>;
@@ -836,6 +843,32 @@
 			};
 		};
 	};
+	/* VD56G4 on link B, VC1 on port A, 8-bit double pixel (next to the OMS) */
+	f_bvd1cd_link: fragment@33 {
+		target = <&i2c_csi_dsi0>;
+		__dormant__ {
+			max9296a@48 {
+				links {
+					#address-cells = <1>;
+					#size-cells = <0>;
+					link_b_vd1cd: link@1 {
+						reg = <1>;
+						gmsl,mode = "gmsl2";
+						gmsl,rate-gbps = <3>;
+						gmsl,ser-addr = <0x42>;
+						gmsl,i2c-translate = <0x11 0x10>;
+						gmsl,ser-pipe = <2>;	/* MAX96717 pipe Z */
+						gmsl,stream-id = <1>;
+						gmsl,pipe = <1>;	/* Y */
+						gmsl,bpp8-double;
+						gmsl,data-type = <0x2a>;
+						gmsl,vc = <1>;
+						gmsl,mipi-port = <0>;
+					};
+				};
+			};
+		};
+	};
 
 	__overrides__ {
 		a-1mp = <0>, "+1+2+3";
@@ -851,7 +884,7 @@
 		b-vd56g4-1csi = <0>, "+25+26+28+29";
 		a-1mp-1csi = <0>, "+1+25+26+30";
 		b-1mp-1csi = <0>, "+25+26+31+32";
-		oms-dms-1csi = <0>, "+19+25+26+27+28+29";
+		oms-dms-1csi = <0>, "+19+25+26+27+29+33";
 		a-port = <&link_a_1mp>, "gmsl,mipi-port:0",
 			 <&link_a_vd>, "gmsl,mipi-port:0",
 			 <&link_a_oms>, "gmsl,mipi-port:0";
@@ -890,7 +923,8 @@
 			   <&f_bvd1c_cam>, "target:0=", <&i2c_csi_dsi>,
 			   <&f_a1mp1c_cam>, "target:0=", <&i2c_csi_dsi>,
 			   <&f_b1mp1c_link>, "target:0=", <&i2c_csi_dsi>,
-			   <&f_b1mp1c_cam>, "target:0=", <&i2c_csi_dsi>;
+			   <&f_b1mp1c_cam>, "target:0=", <&i2c_csi_dsi>,
+			   <&f_bvd1cd_link>, "target:0=", <&i2c_csi_dsi>;
 		dser-addr = <&max9296a>, "reg:0";
 		link-frequency = <&mipi_port_a>, "link-frequency#0",
 				 <&mipi_port_b>, "link-frequency#0",

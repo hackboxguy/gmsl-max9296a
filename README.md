@@ -192,8 +192,11 @@ pad 0/1 = the link A/B camera, then one source pad per receiver channel in
 channel order (`gmsl,channels`, default `<0 1>`; unassigned channels get a
 placeholder pad). Each source pad reports its link's VC and data type through
 `get_frame_desc` and the camera's format; `V4L2_CID_LINK_FREQ` and
-`get_mbus_config` give the shared port's rate and lanes. `s_stream()` starts
-or stops both cameras. Without a `ports` graph nothing changes.
+`get_mbus_config` give the shared port's rate and lanes (on any pad).
+`s_stream()` starts or stops the cameras whose receiver channel is in use,
+and fails if one of them does not start. The subdev keeps no format state of
+its own: formats are the cameras' (a try set is answered with the active
+format). Without a `ports` graph nothing changes.
 
 Rules:
 - Links sharing a port need distinct `gmsl,vc` (checked for every
@@ -209,8 +212,16 @@ On the Pi 5 (rp1-cfe):
   `rp1-cfe-csi2_ch2`.
 - rp1-cfe starts its source once all linked channels stream, so with both
   channel links enabled the two cameras start together. With only one channel
-  link enabled the other camera still runs (its packets are dropped by the
-  receiver).
+  link enabled only that camera is started.
+- Stop and start both video nodes together. While both are linked, stopping
+  one stalls the other (rp1-cfe pairs them), and restarting one while the
+  other runs resets rp1-cfe's D-PHY under the running port and calls
+  `s_stream(1)` a second time, which the V4L2 core refuses with a warning
+  (`call_s_stream`) before it reaches this driver: both channels then stall
+  until both are stopped and started again (measured). `gmsl-stream` does
+  this.
+- Stop streaming before unbinding a camera or the deserializer driver:
+  rp1-cfe does not survive its source going away while streaming.
 - With both channels streaming, rp1-cfe delivers the frames in pairs: both
   buffers carry the same timestamp, at the slower camera's rate, and a pair is
   dropped each time the two cameras' frame starts drift past each other (OMS
@@ -341,15 +352,18 @@ one first.
 | `b-vd56g4-dual` | VD56G4 on link B for use with a second GMSL2 camera: serializer 0x42, sensor alias 0x11, stream 1 on pipe Y |
 | `oms-dms` | `a-oms-3g` + `b-vd56g4-dual` |
 | `a-oms-1csi`, `a-1mp-1csi` | link A camera on the shared port: MIPI port A, VC0, rp1-cfe `csi2_ch0` |
-| `b-vd56g4-1csi`, `b-1mp-1csi` | link B camera on the shared port: MIPI port A, VC1, rp1-cfe `csi2_ch2` (VD56G4: serializer 0x42, sensor 0x11, 8-bit double pixel) |
-| `oms-dms-1csi` | `a-oms-1csi` + `b-vd56g4-1csi`: both cameras through HAT CSI0 → Pi J4 only |
+| `b-vd56g4-1csi`, `b-1mp-1csi` | link B camera on the shared port: MIPI port A, VC1, rp1-cfe `csi2_ch2` (VD56G4: serializer 0x42, sensor 0x11, plain 8-bit for use next to a 1MP) |
+| `oms-dms-1csi` | OMS + VD56G4 through HAT CSI0 → Pi J4 only (VD56G4 in 8-bit double pixel to match the OMS, so not `a-oms-1csi,b-vd56g4-1csi`, which fails probe) |
 | `a-port`, `b-port` | MIPI port per link: 0 = A (HAT CSI0), 1 = B (HAT CSI1); defaults A→0, B→1 |
 | `a-cam0`, `b-cam1` | route link A to Pi CAM0 / link B to Pi CAM1 instead of the default (A→CAM1, B→CAM0) |
 | `i2c-cam1` | deserializer I2C via the CAM1 connector |
 | `dser-addr`, `link-frequency` | deserializer address, CSI-2 link frequency of both ports |
 
 Pick at most one camera per link, and use either `*-1csi` parameters for both
-links or none. OMS + 1MP cannot share a port (the OMS needs 500 MHz, the 1MP
+links or none. Two links on one MIPI port always need distinct `gmsl,vc`, so
+`a-port`/`b-port` overrides that put both links on one port without the
+`*-1csi` parameters now fail probe (they could not be told apart before
+either). OMS + 1MP cannot share a port (the OMS needs 500 MHz, the 1MP
 300 MHz).
 
 `cat /sys/bus/i2c/devices/10-0048/status` shows per-link state.
@@ -396,7 +410,7 @@ which fails while a compositor owns the screen.
 | 1MP (link A) + VD56G4 (link B) together | validated: each camera started and stopped 20 times while the other streamed 2100/2100 frames with no sequence gaps, both orders, after a power cycle; re-run with the two-GMSL2 changes: both together 600/450 frames, each camera started and stopped 10 times while the other streamed 1500/1500 frames, no sequence gaps |
 | OMS alone at 3 Gbps (`a-oms-3g`: re-rate, address move, aliases, double pixel) | validated: cold boot, 100/100 frames at 30.24 fps, 10/10 start/stop |
 | OMS (link A) + VD56G4 (link B) together (`oms-dms`) | validated: 3 cold boots, both streaming at once (OMS 300/300 at 30.1 fps, DMS 300/300 at 29.9 fps, no sequence gaps); each camera started and stopped 10 times while the other streamed (DMS 1500/1500 frames, no gaps) |
-| OMS + VD56G4 on one MIPI port (`oms-dms-1csi`) | validated: both streaming at once through one receiver, 600/600 frame pairs (29.9 fps, frames paired by rp1-cfe), OMS image checked; one channel linked: OMS 30.24 / DMS 29.90 fps; 10/10 start/stop of the pair; `gmsl-stream` with both viewers at about 30 fps |
+| OMS + VD56G4 on one MIPI port (`oms-dms-1csi`) | validated: both streaming at once through one receiver, 600/600 frame pairs (29.9 fps, frames paired by rp1-cfe), OMS image checked; one channel linked: OMS 30.24 / DMS 29.90 fps, the other camera not started; 10/10 start/stop of the pair; `gmsl-stream` with both viewers at about 30 fps. Restarting one node while the other streams stalls both (rp1-cfe, see above); stopping and starting both recovers |
 | 1MP + 1MP or 1MP + VD56G4 on one MIPI port (`a-1mp-1csi`, `b-1mp-1csi`, `b-vd56g4-1csi`) | untested (overlay only) |
 | Jetson Orin | not yet (same driver, different overlay) |
 
