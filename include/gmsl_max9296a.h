@@ -108,7 +108,11 @@ struct gmsl_des_ops {
 	/*
 	 * Start (@on) or stop the MIPI port @link's video goes out on: releases
 	 * or holds the port's PHYs in standby, refcounted per port. Call it from
-	 * s_stream() once the CSI-2 receiver is running.
+	 * s_stream() once the CSI-2 receiver is running. With two GMSL2 links,
+	 * port_stream(on) waits while any camera is between link_claim() and
+	 * link_release(): never call it from inside that window (deadlock), and
+	 * it fails with -ENOLINK if the link stopped answering after both links
+	 * were selected.
 	 */
 	int (*port_stream)(struct gmsl_des *des, u32 link, bool on);
 

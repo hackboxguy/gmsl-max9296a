@@ -21,6 +21,16 @@
  * Both links come out of reset in GMSL2 mode; a link is switched to GMSL1
  * when its camera claims it, followed by a data-path reset and a lock wait.
  *
+ * Two GMSL2 cameras (LINK_CFG = both links): both serializers and both
+ * sensors power up at the same I2C addresses, so this driver brings each GMSL2
+ * link up on its own (LINK_CFG = that link) and, for links whose DT node has
+ * gmsl,ser-addr, moves the serializer to that address, programs its I2C
+ * address translation (sensor alias -> real address) and TX stream ID. Once
+ * every GMSL2 link in DT is up, it selects both links. A link whose camera
+ * powers up at another GMSL2 rate (gmsl,native-rate-gbps) is locked at that
+ * rate and then re-rated, serializer first, because the MAX9296A has one
+ * GMSL2 rate for both links.
+ *
  * Nothing here is specific to a host SoC.
  */
 #include <linux/bits.h>
@@ -55,6 +65,11 @@
 #define REG_CTRL3		0x0013	/* bit3: GMSL2 link locked */
 #define  CTRL3_LOCKED		BIT(3)
 #define REG_STR_SEL(p)		(0x0050 + (p))	/* pipe p <- GMSL2 stream ID */
+#define REG_BACKTOP21		0x031c	/* [7:4] bpp8dbl pipe U..X */
+#define REG_BACKTOP24		0x031f	/* [7:4] bpp8dbl_mode pipe U..X */
+#define  BPP8DBL(p)		BIT(4 + (p))
+#define REG_MIPI_TX51(c)	(0x0433 + 0x40 * (c))	/* MIPI controller c */
+#define  TX51_ALT_MEM_MAP_8	BIT(1)
 #define REG_GPIO4_A		0x02bc
 #define REG_GPIO4_B		0x02bd
 #define REG_BACKTOP12		0x0313	/* [7:3] soft_bpp_x, [1] CSI_OUT_EN */
@@ -83,6 +98,20 @@
 #define  PIPE_MAP0_SRC		0x02
 #define  PIPE_DPHY_DEST		0x22
 
+/* ---- GMSL2 serializer (MAX9295A / MAX96717 family) ---- */
+#define SER_REG0		0x0000	/* [7:1] device address */
+#define SER_REG1		0x0001	/* [3:2] TX_RATE: 1 = 3 Gbps, 2 = 6 Gbps */
+#define  SER_TX_RATE		GENMASK(3, 2)
+#define SER_I2C_SRC(n)		(0x0042 + 2 * (n))	/* [7:1] alias */
+#define SER_I2C_DST(n)		(0x0043 + 2 * (n))	/* [7:1] real address */
+#define SER_TX3(p)		(0x0053 + 4 * (p))	/* [1:0] TX stream ID of pipe p */
+#define SER_BPP8DBL		0x0312	/* bit p: pipe p 8-bit double */
+#define SER_SOFT_BPP(p)		(0x031c + (p))	/* [5] enable, [4:0] bpp */
+#define SER_DEF_ADDR		0x40
+#define MAX_XLATE		2
+/* TX source ID registers, set to the new address (upstream max_ser_fix_tx_ids) */
+static const u16 ser_tr3_regs[] = { 0x007b, 0x0083, 0x008b, 0x0093, 0x00a3, 0x00ab };
+
 #define DELAY_MS		200	/* settle time used by the vendor sequence */
 #define MAX_DEFERRED		4
 
@@ -102,6 +131,16 @@ struct gmsl_des_link {
 	struct gmsl_des_link_info info;
 	bool present;			/* described in DT */
 	u32 rate_gbps;			/* GMSL2 forward rate */
+	u32 native_rate_gbps;		/* serializer power-up rate */
+	bool rerated;			/* serializer moved to rate_gbps */
+	/* serializer set up by this driver (GMSL2, optional) */
+	u8 ser_def_addr;		/* power-up address */
+	u8 ser_addr;			/* gmsl,ser-addr, 0 = leave it */
+	u32 xlate[MAX_XLATE][2];	/* alias, real */
+	unsigned int n_xlate;
+	u32 ser_pipe;			/* serializer pipe of the video */
+	bool dbl8;			/* 8-bit double pixel mode */
+	bool alive;			/* split: serializer answered after the last reselect */
 	struct device *client;		/* claiming camera, NULL if free */
 	bool up;			/* configured + enabled */
 };
@@ -119,6 +158,8 @@ struct gmsl_des {
 	unsigned int clients;
 	u32 poc_mfp;			/* deserializer MFP pin used for PoC, or ~0 */
 	u8 links_enabled;		/* REG_GMSL1_EN shadow */
+	bool split;			/* two GMSL2 links: brought up one by one */
+	u8 selected;			/* split: LINK_CFG mask last written */
 	bool ready;
 	unsigned long probe_jiffies;
 	struct delayed_work retry_work;	/* re-attach deferred GMSL2 clients */
@@ -173,8 +214,138 @@ static int des_update(struct gmsl_des *des, u16 reg, u8 mask, u8 val)
 	return des_write(des, reg, (v & ~mask) | (val & mask));
 }
 
+/* registers of a serializer behind the deserializer (16-bit address) */
+static int ser_write(struct gmsl_des *des, u8 addr, u16 reg, u8 val)
+{
+	u8 buf[3] = { reg >> 8, reg & 0xff, val };
+	struct i2c_msg msg = { .addr = addr, .len = 3, .buf = buf };
+
+	return des_xfer(des, &msg, 1);
+}
+
+static int ser_read(struct gmsl_des *des, u8 addr, u16 reg, u8 *val)
+{
+	u8 buf[2] = { reg >> 8, reg & 0xff };
+	struct i2c_msg msgs[2] = {
+		{ .addr = addr, .len = 2, .buf = buf },
+		{ .addr = addr, .flags = I2C_M_RD, .len = 1, .buf = val },
+	};
+
+	return des_xfer(des, msgs, 2);
+}
+
+static int ser_update(struct gmsl_des *des, u8 addr, u16 reg, u8 mask, u8 val)
+{
+	u8 v;
+	int ret = ser_read(des, addr, reg, &v);
+
+	if (ret)
+		return ret;
+	return ser_write(des, addr, reg, (v & ~mask) | (val & mask));
+}
+
 /* ------------------------------------------------------------------ */
 /* Device tree                                                         */
+
+/* Optional serializer properties of a GMSL2 link. */
+static int des_parse_ser(struct gmsl_des *des, struct device_node *np, u32 l)
+{
+	struct gmsl_des_link *link = &des->links[l];
+	u32 v, x[2 * MAX_XLATE];
+	int n, i;
+
+	link->native_rate_gbps = link->rate_gbps;
+	of_property_read_u32(np, "gmsl,native-rate-gbps", &link->native_rate_gbps);
+	if (link->native_rate_gbps != 3 && link->native_rate_gbps != 6)
+		return dev_err_probe(des->dev, -EINVAL, "%pOF: gmsl,native-rate-gbps must be 3 or 6\n", np);
+
+	v = SER_DEF_ADDR;
+	of_property_read_u32(np, "gmsl,ser-default-addr", &v);
+	link->ser_def_addr = v;
+	if (!of_property_read_u32(np, "gmsl,ser-addr", &v)) {
+		if (v < 0x08 || v > 0x77 || v == des->i2c->addr)
+			return dev_err_probe(des->dev, -EINVAL, "%pOF: bad gmsl,ser-addr\n", np);
+		link->ser_addr = v;
+	}
+	link->ser_pipe = 2;	/* Z: the video pipe of the MAX96717 */
+	of_property_read_u32(np, "gmsl,ser-pipe", &link->ser_pipe);
+	if (link->ser_pipe >= GMSL_DES_NUM_PIPES)
+		return dev_err_probe(des->dev, -EINVAL, "%pOF: bad gmsl,ser-pipe\n", np);
+	link->dbl8 = of_property_read_bool(np, "gmsl,bpp8-double");
+
+	n = of_property_count_u32_elems(np, "gmsl,i2c-translate");
+	if (n > 0) {
+		if (n % 2 || n > 2 * MAX_XLATE || !link->ser_addr)
+			return dev_err_probe(des->dev, -EINVAL,
+					     "%pOF: gmsl,i2c-translate needs gmsl,ser-addr and 1..%d <alias real> pairs\n",
+					     np, MAX_XLATE);
+		of_property_read_u32_array(np, "gmsl,i2c-translate", x, n);
+		for (i = 0; i < n / 2; i++) {
+			if (x[2 * i] > 0x77 || x[2 * i + 1] > 0x77)
+				return dev_err_probe(des->dev, -EINVAL, "%pOF: bad gmsl,i2c-translate\n", np);
+			link->xlate[i][0] = x[2 * i];
+			link->xlate[i][1] = x[2 * i + 1];
+		}
+		link->n_xlate = n / 2;
+	}
+	return 0;
+}
+
+/*
+ * Two GMSL2 links: the serializers must be moved to distinct addresses, the
+ * aliases must not collide, and the stream IDs must differ (the pipes select
+ * their stream by ID only).
+ */
+static int des_check_dual(struct gmsl_des *des)
+{
+	struct gmsl_des_link *a = &des->links[0], *b = &des->links[1];
+	struct gmsl_des_link *k[2] = { a, b };
+	unsigned int i, j, m, n;
+
+	if (!a->ser_addr || !b->ser_addr || a->ser_addr == b->ser_addr)
+		return dev_err_probe(des->dev, -EINVAL,
+				     "two GMSL2 links need distinct gmsl,ser-addr\n");
+	/* the TX source ID is the address' low 3 bits (upstream fix_tx_ids) */
+	if ((a->ser_addr & 7) == (b->ser_addr & 7))
+		return dev_err_probe(des->dev, -EINVAL,
+				     "two GMSL2 links: gmsl,ser-addr must differ in the low 3 bits\n");
+	if (a->info.stream_id == b->info.stream_id)
+		return dev_err_probe(des->dev, -EINVAL,
+				     "two GMSL2 links need distinct gmsl,stream-id\n");
+	if (a->info.mipi_port == b->info.mipi_port && a->dbl8 != b->dbl8)
+		return dev_err_probe(des->dev, -EINVAL,
+				     "links on one MIPI port must agree on gmsl,bpp8-double\n");
+
+	/*
+	 * Each link needs a translation (an untranslated address reaches both
+	 * links), and no alias may equal a real address on either link, a
+	 * serializer address or the deserializer's.
+	 */
+	for (m = 0; m < 2; m++) {
+		if (!k[m]->n_xlate)
+			return dev_err_probe(des->dev, -EINVAL,
+					     "two GMSL2 links: link %c needs gmsl,i2c-translate\n", 'A' + m);
+		for (i = 0; i < k[m]->n_xlate; i++) {
+			u32 alias = k[m]->xlate[i][0];
+
+			if (alias == des->i2c->addr)
+				goto clash;
+			for (n = 0; n < 2; n++) {
+				if (alias == k[n]->ser_addr || alias == k[n]->ser_def_addr)
+					goto clash;
+				for (j = 0; j < k[n]->n_xlate; j++) {
+					if (alias == k[n]->xlate[j][1])
+						goto clash;
+					if ((n != m || j != i) && alias == k[n]->xlate[j][0])
+						goto clash;
+				}
+			}
+		}
+	}
+	return 0;
+clash:
+	return dev_err_probe(des->dev, -EINVAL, "two GMSL2 links: I2C alias clash\n");
+}
 
 static int des_parse_dt(struct gmsl_des *des)
 {
@@ -278,6 +449,9 @@ static int des_parse_dt(struct gmsl_des *des)
 			}
 			rate = r;
 			des->links[l].rate_gbps = r;
+			ret = des_parse_ser(des, child, l);
+			if (ret)
+				goto put_links;
 			n_gmsl2++;
 		}
 		li->lanes = des->port_lanes[li->mipi_port];
@@ -292,8 +466,12 @@ static int des_parse_dt(struct gmsl_des *des)
 				    'X' + des->links[0].info.pipe);
 		goto put_links;
 	}
-	if (n_gmsl2 == 2)
-		dev_warn(dev, "two GMSL2 links (LINK_CFG=3): untested configuration\n");
+	if (n_gmsl2 == 2) {
+		ret = des_check_dual(des);
+		if (ret)
+			goto put_links;
+		des->split = true;
+	}
 
 put_links:
 	of_node_put(links);
@@ -502,6 +680,226 @@ static int des_map_pipe(struct gmsl_des *des, u32 l)
 	       des_write(des, base + PIPE_MAP_EN, 0x07);
 }
 
+static u8 rate_code(u32 gbps)
+{
+	return gbps == 6 ? 2 : 1;
+}
+
+/*
+ * Select a GMSL2 link and wait for it to lock. @rate: RX_RATE code to set
+ * first (0: leave it). Without a GMSL1 link up, this resets the data path;
+ * with one up, only a rate change does (the measured mixed-mode rule).
+ */
+static int des_gmsl2_lock(struct gmsl_des *des, u32 l, u8 rate, unsigned int timeout_ms)
+{
+	bool reset = rate || !des_any_up(des, GMSL_DES_MODE_GMSL1);
+	u8 ctrl0 = des->split ? CTRL0_REG_ENABLE | BIT(l) : des_ctrl0_gmsl2(des);
+	int ret;
+
+	if (rate) {
+		ret = des_update(des, REG_RX_RATE, 0x03, rate);
+		if (ret)
+			return ret;
+	}
+	ret = des_write(des, REG_CTRL0, (reset ? CTRL0_RESET_ONESHOT : 0) | ctrl0);
+	if (ret)
+		return ret;
+	if (des->split)
+		des->selected = BIT(l);
+	msleep(DELAY_MS);
+	return des_wait_lock(des, l, timeout_ms);
+}
+
+/* The serializer of link @l answers at its power-up or its new address. */
+static int des_ser_find(struct gmsl_des *des, u32 l, u8 *addr)
+{
+	const struct gmsl_des_link *link = &des->links[l];
+	u8 cand[2] = { link->ser_def_addr, link->ser_addr }, v;
+	unsigned int i, j;
+
+	for (i = 0; i < 10; i++) {
+		for (j = 0; j < ARRAY_SIZE(cand); j++) {
+			if (!cand[j])
+				continue;
+			if (!ser_read(des, cand[j], SER_REG0, &v) && v) {
+				*addr = cand[j];
+				return 0;
+			}
+		}
+		msleep(50);
+	}
+	dev_err(des->dev, "link %c: no serializer at 0x%02x%s\n", 'A' + l,
+		link->ser_def_addr, link->ser_addr ? " or its gmsl,ser-addr" : "");
+	return -ENODEV;
+}
+
+/*
+ * Bring a GMSL2 link up: at the serializer's power-up rate first when that
+ * differs from the link rate, re-rate the serializer, then the deserializer.
+ * If the link does not lock at the power-up rate, the serializer may already
+ * run at the link rate (deserializer driver reloaded): try that.
+ */
+static int des_gmsl2_up(struct gmsl_des *des, u32 l, unsigned int timeout_ms)
+{
+	struct gmsl_des_link *link = &des->links[l];
+	u8 target = rate_code(link->rate_gbps), sa;
+	int ret;
+
+	if (link->native_rate_gbps == link->rate_gbps)
+		return des_gmsl2_lock(des, l, 0, timeout_ms);
+	if (link->rerated) {
+		ret = des_gmsl2_lock(des, l, target, timeout_ms);
+		if (ret != -ENOLINK)
+			return ret;
+		/* serializer lost power since (back at its native rate)? */
+		dev_info(des->dev, "link %c: no lock at %u Gbps, re-rating again\n",
+			 'A' + l, link->rate_gbps);
+		link->rerated = false;
+	}
+
+	ret = des_gmsl2_lock(des, l, rate_code(link->native_rate_gbps), timeout_ms);
+	if (!ret) {
+		ret = des_ser_find(des, l, &sa);
+		if (ret) {
+			/* leave the shared rate at the link rate for the other link */
+			des_update(des, REG_RX_RATE, 0x03, target);
+			return ret;
+		}
+		/* the link drops with this write; an error here is not fatal */
+		if (ser_update(des, sa, SER_REG1, SER_TX_RATE, target << 2))
+			dev_warn(des->dev, "link %c: serializer rate write not acknowledged\n", 'A' + l);
+		dev_info(des->dev, "link %c: serializer 0x%02x re-rated %u -> %u Gbps\n",
+			 'A' + l, sa, link->native_rate_gbps, link->rate_gbps);
+	} else {
+		dev_info(des->dev, "link %c: no lock at %u Gbps, trying %u Gbps\n",
+			 'A' + l, link->native_rate_gbps, link->rate_gbps);
+	}
+	ret = des_gmsl2_lock(des, l, target, timeout_ms);
+	if (!ret)
+		link->rerated = true;
+	return ret;
+}
+
+/*
+ * Serializer setup owned by this driver (GMSL2 link locked and, with two
+ * GMSL2 links, the only one selected): address, TX source IDs, I2C address
+ * translation, TX stream ID, 8-bit double pixel mode.
+ */
+static int des_ser_setup(struct gmsl_des *des, u32 l)
+{
+	struct gmsl_des_link *link = &des->links[l];
+	unsigned int i;
+	u8 sa, v;
+	int ret;
+
+	ret = des_ser_find(des, l, &sa);
+	if (ret)
+		return ret;
+
+	if (link->ser_addr && sa != link->ser_addr) {
+		ret = ser_write(des, sa, SER_REG0, link->ser_addr << 1);
+		if (ret)
+			return ret;
+		msleep(10);
+		ret = ser_read(des, link->ser_addr, SER_REG0, &v);
+		if (ret) {
+			dev_err(des->dev, "link %c: serializer not at 0x%02x after the move\n",
+				'A' + l, link->ser_addr);
+			return ret;
+		}
+		dev_info(des->dev, "link %c: serializer 0x%02x -> 0x%02x\n",
+			 'A' + l, sa, link->ser_addr);
+		sa = link->ser_addr;
+	}
+	if (link->ser_addr) {
+		for (i = 0; i < ARRAY_SIZE(ser_tr3_regs); i++) {
+			ret = ser_write(des, sa, ser_tr3_regs[i], sa);
+			if (ret)
+				return ret;
+		}
+		for (i = 0; i < link->n_xlate; i++) {
+			ret = ser_write(des, sa, SER_I2C_SRC(i), link->xlate[i][0] << 1) ?:
+			      ser_write(des, sa, SER_I2C_DST(i), link->xlate[i][1] << 1);
+			if (ret)
+				return ret;
+		}
+		ret = ser_update(des, sa, SER_TX3(link->ser_pipe), 0x03, link->info.stream_id);
+		if (ret)
+			return ret;
+	}
+	if (link->dbl8) {
+		/* two 8-bit pixels per 16-bit word: halves the pipe's pixel rate */
+		ret = ser_update(des, sa, SER_BPP8DBL, BIT(link->ser_pipe), BIT(link->ser_pipe)) ?:
+		      ser_write(des, sa, SER_SOFT_BPP(link->ser_pipe), 0x20 | 16);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
+/*
+ * Deserializer side of 8-bit double pixel mode for the link's pipe and port
+ * (the reset default is off; ALT_MEM_MAP_8 is per port, see des_check_dual()).
+ */
+static int des_dbl8(struct gmsl_des *des, u32 l)
+{
+	const struct gmsl_des_link_info *li = &des->links[l].info;
+	u8 on = 0xff;
+	u8 ctrl = li->mipi_port ? 2 : 1;	/* MIPI controller of the port */
+
+	return des_update(des, REG_BACKTOP21, BPP8DBL(li->pipe), on) ?:
+	       des_update(des, REG_BACKTOP24, BPP8DBL(li->pipe), on) ?:
+	       des_update(des, REG_MIPI_TX51(ctrl), TX51_ALT_MEM_MAP_8, on);
+}
+
+/*
+ * Two GMSL2 links, brought up one at a time: once every one in DT is up,
+ * select them all (LINK_CFG = 3). This re-trains both links, so it is done
+ * before any port streams; with only some up, select those.
+ */
+static void des_split_select(struct gmsl_des *des)
+{
+	u8 up = 0, all = 0, v;
+	unsigned int l;
+
+	for (l = 0; l < GMSL_DES_NUM_LINKS; l++) {
+		if (!des->links[l].present || des->links[l].info.mode != GMSL_DES_MODE_GMSL2)
+			continue;
+		all |= BIT(l);
+		if (des->links[l].up)
+			up |= BIT(l);
+	}
+	if (!up || up == des->selected)
+		return;
+	if (des_write(des, REG_CTRL0, CTRL0_RESET_ONESHOT | CTRL0_REG_ENABLE | up))
+		return;
+	des->selected = up;
+	msleep(DELAY_MS);
+	des_wait_lock(des, 0, 1000);	/* 0x0013: one lock bit on the MAX9296A */
+	/*
+	 * The MAX9296A has no per-link lock bit, so check each link by
+	 * reading its serializer at its own address.
+	 */
+	for (l = 0; l < GMSL_DES_NUM_LINKS; l++) {
+		struct gmsl_des_link *link = &des->links[l];
+		unsigned int i;
+
+		if (!(up & BIT(l)))
+			continue;
+		link->alive = false;
+		for (i = 0; i < 10 && !link->alive; i++) {
+			link->alive = !ser_read(des, link->ser_addr, SER_REG0, &v);
+			if (!link->alive)
+				msleep(50);
+		}
+		if (!link->alive)
+			dev_err(des->dev, "link %c: serializer 0x%02x not answering with LINK_CFG=%u\n",
+				'A' + l, link->ser_addr, up);
+	}
+	if (up == all)
+		dev_info(des->dev, "both GMSL2 links selected (LINK_CFG=3)\n");
+}
+
 static int des_link_configure(struct gmsl_des *des, u32 l,
 			      const struct gmsl_des_gmsl1_cfg *g1,
 			      unsigned int timeout_ms)
@@ -532,6 +930,11 @@ static int des_link_configure(struct gmsl_des *des, u32 l,
 	ret = des_map_pipe(des, l);
 	if (ret)
 		return ret;
+	if (li->mode == GMSL_DES_MODE_GMSL2 && des->links[l].dbl8) {
+		ret = des_dbl8(des, l);
+		if (ret)
+			return ret;
+	}
 
 	des->links_enabled |= BIT(l);
 	ret = des_write(des, REG_GMSL1_EN, des->links_enabled);
@@ -545,30 +948,37 @@ static int des_link_configure(struct gmsl_des *des, u32 l,
 	 * then comes up by selecting it again, without another reset. A GMSL2
 	 * link brought up while a GMSL1 link runs needs no reset either.
 	 */
-	if (li->mode == GMSL_DES_MODE_GMSL1)
+	if (li->mode == GMSL_DES_MODE_GMSL1) {
 		ret = des_write(des, REG_CTRL0, CTRL0_RESET_ONESHOT |
 				CTRL0_AUTO_LINK | CTRL0_REG_ENABLE | (l + 1));
-	else if (des_any_up(des, GMSL_DES_MODE_GMSL1))
-		ret = des_write(des, REG_CTRL0, des_ctrl0_gmsl2(des));
-	else
-		ret = des_write(des, REG_CTRL0, CTRL0_RESET_ONESHOT | des_ctrl0_gmsl2(des));
-	if (ret)
-		return ret;
-	msleep(DELAY_MS);
-
-	ret = des_wait_lock(des, l, timeout_ms);
-	if (ret) {
+		if (ret)
+			return ret;
+		msleep(DELAY_MS);
+		ret = des_wait_lock(des, l, timeout_ms);
+	} else {
+		ret = des_gmsl2_up(des, l, timeout_ms);
+	}
+	if (ret == -ENOLINK)
 		dev_err(des->dev, "link %c (%s): no lock - camera not connected / no PoC?\n",
 			'A' + l, li->mode == GMSL_DES_MODE_GMSL1 ? "GMSL1" : "GMSL2");
+	if (ret)
 		return ret;
+	if (li->mode == GMSL_DES_MODE_GMSL2 &&
+	    (des->links[l].ser_addr || des->links[l].dbl8)) {
+		ret = des_ser_setup(des, l);
+		if (ret)
+			return ret;
 	}
 	if (li->mode == GMSL_DES_MODE_GMSL1 && des_n_gmsl2(des)) {
 		ret = des_write(des, REG_CTRL0, des_ctrl0_gmsl2(des));
 		if (ret)
 			return ret;
 	}
-	/* a data-path reset or reselect re-trains links that were already up */
-	for (o = 0; o < GMSL_DES_NUM_LINKS; o++)
+	/*
+	 * A data-path reset or reselect re-trains links that were already up.
+	 * Two GMSL2 links: the others are deselected until des_split_select().
+	 */
+	for (o = 0; o < GMSL_DES_NUM_LINKS && !des->split; o++)
 		if (o != l && des->links[o].up && des_wait_lock(des, o, timeout_ms))
 			dev_warn(des->dev, "link %c: no lock after link %c came up\n",
 				 'A' + o, 'A' + l);
@@ -711,10 +1121,17 @@ static int op_link_claim(struct gmsl_des *des, u32 l, struct device *client,
 		des->links_enabled &= ~BIT(l);
 		des_write(des, REG_GMSL1_EN, des->links_enabled);
 		des_write(des, REG_PIPE_BASE(link->info.pipe) + PIPE_MAP_EN, 0);
+		if (des->split) {
+			/* link disabled: it is not up any more; back to the others */
+			link->up = false;
+			link->alive = false;
+			des_split_select(des);
+		}
 		goto err;
 	}
 	link->client = client;
 	link->up = true;
+	link->alive = true;	/* its serializer just answered (des_ser_setup) */
 	dev_info(des->dev, "link %c (%s, pipe %c) -> MIPI port %c VC%u DT 0x%02x, %u lanes @ %llu Mbps/lane, for %s\n",
 		 'A' + l, link->info.mode == GMSL_DES_MODE_GMSL1 ? "GMSL1" : "GMSL2",
 		 'X' + link->info.pipe, 'A' + link->info.mipi_port, link->info.vc,
@@ -731,6 +1148,11 @@ err:
 
 static void op_link_release(struct gmsl_des *des, u32 l)
 {
+	if (des->split) {
+		mutex_lock(&des->lock);
+		des_split_select(des);
+		mutex_unlock(&des->lock);
+	}
 	mutex_unlock(&des->claim_lock);
 }
 
@@ -775,26 +1197,41 @@ static int op_port_stream(struct gmsl_des *des, u32 l, bool on)
 		return -ENOENT;
 	p = des->links[l].info.mipi_port;
 
+	/*
+	 * Two GMSL2 links: another camera's bring-up reselects links, which
+	 * would cut this stream; wait for it (claim to release) to finish.
+	 */
+	if (on && des->split)
+		mutex_lock(&des->claim_lock);
 	mutex_lock(&des->lock);
-	if (on) {
+	if (on && des->split && !des->links[l].alive) {
+		dev_err(des->dev, "link %c: not answering since both links were selected\n", 'A' + l);
+		ret = -ENOLINK;
+	} else if (on) {
 		if (des->port_streaming[p]++ == 0)
 			ret = des_update(des, REG_MIPI_PHY2, PHY_RUN(p), PHY_RUN(p));
 	} else if (des->port_streaming[p] && --des->port_streaming[p] == 0) {
 		ret = des_update(des, REG_MIPI_PHY2, PHY_RUN(p), 0);
 	}
 	mutex_unlock(&des->lock);
+	if (on && des->split)
+		mutex_unlock(&des->claim_lock);
 	return ret;
 }
 
-static ssize_t op_status(struct gmsl_des *des, u32 l, char *buf)
+/* Text dump of link @l, appended at @at of a sysfs page buffer. */
+static ssize_t des_status_at(struct gmsl_des *des, u32 l, char *buf, int at)
 {
 	const struct gmsl_des_link_info *li;
+	const struct gmsl_des_link *link;
 	u8 lock = 0, en = 0, csi = 0, phy = 0, map_en = 0, dest = 0, mode = 0;
+	u8 rate = 0, ctrl0 = 0;
 	u16 base;
 
 	if (l >= GMSL_DES_NUM_LINKS || !des->links[l].present)
-		return sysfs_emit(buf, "link %c not in device tree\n", 'A' + l);
-	li = &des->links[l].info;
+		return sysfs_emit_at(buf, at, "link %c not in device tree\n", 'A' + l);
+	link = &des->links[l];
+	li = &link->info;
 	base = REG_PIPE_BASE(li->pipe);
 
 	mutex_lock(&des->lock);
@@ -805,17 +1242,27 @@ static ssize_t op_status(struct gmsl_des *des, u32 l, char *buf)
 	des_read(des, REG_REG6, &mode);
 	des_read(des, base + PIPE_MAP_EN, &map_en);
 	des_read(des, base + PIPE_DPHY_DEST, &dest);
+	des_read(des, REG_RX_RATE, &rate);
+	des_read(des, REG_CTRL0, &ctrl0);
 	mutex_unlock(&des->lock);
 
-	return sysfs_emit(buf,
+	return sysfs_emit_at(buf, at,
 		"link=%c mode=%s pipe=%c port=%c vc=%u dt=0x%02x lanes=%u link_freq=%llu\n"
 		"locked=%u link_en=0x%02x reg6=0x%02x csi_out=0x%02x phy_stdby_n=0x%x port_streaming=%u\n"
-		"pipe_map_en=0x%02x dphy_dest=0x%02x\n",
+		"pipe_map_en=0x%02x dphy_dest=0x%02x rx_rate=%u ctrl0=0x%02x\n"
+		"rate_gbps=%u native_rate_gbps=%u rerated=%u ser_addr=0x%02x stream_id=%u bpp8_double=%u\n",
 		'A' + l, li->mode == GMSL_DES_MODE_GMSL1 ? "gmsl1" : "gmsl2",
 		'X' + li->pipe, 'A' + li->mipi_port, li->vc, li->data_type,
 		li->lanes, li->link_freq,
 		lock, en, mode, csi, phy >> 4, des->port_streaming[li->mipi_port],
-		map_en, dest);
+		map_en, dest, rate & 3, ctrl0,
+		link->rate_gbps, link->native_rate_gbps, link->rerated,
+		link->ser_addr ?: link->ser_def_addr, li->stream_id, link->dbl8);
+}
+
+static ssize_t op_status(struct gmsl_des *des, u32 l, char *buf)
+{
+	return des_status_at(des, l, buf, 0);
 }
 
 const struct gmsl_des_ops gmsl_max9296a_ops = {
@@ -843,7 +1290,7 @@ static ssize_t status_show(struct device *dev, struct device_attribute *attr, ch
 
 	for (l = 0; l < GMSL_DES_NUM_LINKS; l++)
 		if (des->links[l].present)
-			n += op_status(des, l, buf + n);
+			n += des_status_at(des, l, buf, n);
 	return n;
 }
 static DEVICE_ATTR_RO(status);

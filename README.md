@@ -85,8 +85,77 @@ camera@10 {
   driver checks this against `link_info()`.
 - Camera-type GMSL1 settings are not in DT. The camera driver passes them at
   claim time.
-- Two GMSL2 links are accepted with a warning (`LINK_CFG=3`, untested on this
-  rig).
+
+### Optional GMSL2 link properties (serializer set up by this driver)
+
+```dts
+link@0 {
+    ...
+    gmsl,rate-gbps = <3>;             /* link rate */
+    gmsl,native-rate-gbps = <6>;      /* serializer power-up rate, default = link rate */
+    gmsl,ser-default-addr = <0x40>;   /* serializer power-up address, default 0x40 */
+    gmsl,ser-addr = <0x41>;           /* move the serializer here */
+    gmsl,i2c-translate = <0x12 0x10>, <0x55 0x54>;  /* <alias real>, at most 2; needs gmsl,ser-addr */
+    gmsl,ser-pipe = <2>;              /* serializer pipe of the video, default 2 (Z) */
+    gmsl,bpp8-double;                 /* 8-bit double pixel mode, serializer + deserializer */
+};
+```
+
+- **Rate change.** With `gmsl,native-rate-gbps` different from
+  `gmsl,rate-gbps`, the link is locked at the native rate first, then the
+  serializer (`0x0001` TX_RATE) and the deserializer are re-rated and the link
+  relocks. If it does not lock at the native rate, the link rate is tried
+  (serializer already re-rated, e.g. after a deserializer driver reload).
+- **Address move.** With `gmsl,ser-addr`, the serializer is moved there from its
+  power-up address and its TX source IDs (`0x7b`, `0x83`, `0x8b`, `0x93`,
+  `0xa3`, `0xab`) are set to the new address, as upstream `max_ser_fix_tx_ids`
+  does. `gmsl,i2c-translate` programs `0x0042`…`0x0045`. The TX stream ID
+  (`0x0053` + 4 × pipe) is set to `gmsl,stream-id`.
+  - The **MAX9295A ignores TX_STR_SEL**: it keeps its power-up stream ID (pipe
+    Z = 2), measured. Give a MAX9295A link the stream ID of its serializer pipe.
+- **8-bit double pixel** (`gmsl,bpp8-double`): serializer `0x0312` bit pipe and
+  soft BPP 16 (`0x031c` + pipe = `0x30`); deserializer BACKTOP21/24 bits of the
+  pipe and ALT_MEM_MAP_8 of the port's MIPI controller (`0x0433` + 0x40 × c).
+  Halves the pixel rate through the pipes: the OMS (2560-wide RAW8) needs it at
+  3 Gbps.
+- The camera driver then talks to its serializer at `gmsl,ser-addr` and to its
+  sensor at the alias (its node's `reg`). Camera nodes carry the same
+  `gmsl,ser-addr`.
+
+### Two GMSL2 links
+
+Both serializers power up at the same address, so two GMSL2 links need
+distinct `gmsl,ser-addr`, non-clashing aliases and distinct `gmsl,stream-id`
+(probe fails otherwise). Each link is brought up with `LINK_CFG` selecting only
+that link, so only its serializer answers at the power-up address. When every
+GMSL2 link in DT is up (at the last `link_release()`), both links are selected
+(`LINK_CFG=3`, data-path reset). A stream start (`port_stream(on)`) waits while
+a camera is between `link_claim()` and `link_release()`, because the reselect
+re-trains both links. Only one GMSL2 rate exists on the MAX9296A, so both links
+must declare the same `gmsl,rate-gbps`.
+
+Checks at probe for two GMSL2 links: serializer addresses differ in their low 3
+bits (they become the TX source IDs), every link has at least one
+`gmsl,i2c-translate` pair, and no alias equals a real address on either link,
+a serializer address or the deserializer's. The MAX9296A has a single lock bit
+(`0x0013`), so after selecting both links each one is checked by reading its
+serializer at `gmsl,ser-addr`; a link that fails this makes
+`port_stream(on)` return `-ENOLINK`.
+
+Camera drivers must hold their claim (`link_claim()` to `link_release()`)
+until all probe-time sensor I/O is done, control setup included: while a
+claim is released, the other camera's bring-up deselects this link.
+
+Limits:
+- A camera's periodic diagnostics (vb1940, vb56g4a) fail for the ~2 s in which
+  the other camera's link is brought up at boot, and log I2C errors then; they
+  recover once both links are selected.
+- A camera that probes while the other camera streams gets `-EBUSY` from
+  `link_claim()` and stays unbound until it is re-probed (e.g. `modprobe -r`
+  and `modprobe`, or a reboot). Bring both cameras up before streaming.
+- Untested: a native-rate re-rate while a GMSL1 link is up (it forces a
+  data-path reset), and the GMSL1-first deferral combined with two GMSL2
+  links.
 
 ## Client interface
 
@@ -207,6 +276,10 @@ one first.
 |---|---|
 | `a-1mp`, `b-1mp` | 1MP camera on link A (HAT GMSL0) / link B (HAT GMSL1) |
 | `a-vd56g4`, `b-vd56g4` | VD56G4 camera on link A / B (one at a time) |
+| `a-oms`, `b-oms` | OMS camera (VB1940) on link A / B at 6 Gbps |
+| `a-oms-3g` | OMS on link A at 3 Gbps for use with a second GMSL2 camera: re-rated from 6 Gbps, 8-bit double pixel, serializer 0x41, sensor alias 0x12, EEPROM 0x55; sensor CSI-2 lanes at 500 Mbps (`st,mipi-mbps`) |
+| `b-vd56g4-dual` | VD56G4 on link B for use with a second GMSL2 camera: serializer 0x42, sensor alias 0x11, stream 1 on pipe Y |
+| `oms-dms` | `a-oms-3g` + `b-vd56g4-dual` |
 | `a-port`, `b-port` | MIPI port per link: 0 = A (HAT CSI0), 1 = B (HAT CSI1); defaults A→0, B→1 |
 | `a-cam0`, `b-cam1` | route link A to Pi CAM0 / link B to Pi CAM1 instead of the default (A→CAM1, B→CAM0) |
 | `i2c-cam1` | deserializer I2C via the CAM1 connector |
@@ -220,8 +293,9 @@ one first.
 |---|---|
 | 1MP alone (GMSL1) | validated: 30.46 fps, v4l2-compliance 46/46 |
 | VD56G4 alone (GMSL2) | validated: 29.9 fps |
-| 1MP (link A) + VD56G4 (link B) together | validated: each camera started and stopped 20 times while the other streamed 2100/2100 frames with no sequence gaps, both orders, after a power cycle |
-| two GMSL2 cameras | untested (warning at probe) |
+| 1MP (link A) + VD56G4 (link B) together | validated: each camera started and stopped 20 times while the other streamed 2100/2100 frames with no sequence gaps, both orders, after a power cycle; re-run with the two-GMSL2 changes: both together 600/450 frames, each camera started and stopped 10 times while the other streamed 1500/1500 frames, no sequence gaps |
+| OMS alone at 3 Gbps (`a-oms-3g`: re-rate, address move, aliases, double pixel) | validated: cold boot, 100/100 frames at 30.24 fps, 10/10 start/stop |
+| OMS (link A) + VD56G4 (link B) together (`oms-dms`) | validated: 3 cold boots, both streaming at once (OMS 300/300 at 30.1 fps, DMS 300/300 at 29.9 fps, no sequence gaps); each camera started and stopped 10 times while the other streamed (DMS 1500/1500 frames, no gaps) |
 | Jetson Orin | not yet (same driver, different overlay) |
 
 ## License
